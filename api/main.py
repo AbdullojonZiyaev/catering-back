@@ -10,37 +10,13 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from psycopg.rows import dict_row
 from pydantic import BaseModel, Field, SecretStr
 
+import auth
+import tracking
+from db import connect, create_schema
+
 API_KEY = os.environ["DEVICE_API_KEY"]
-
-# Created on start-up so a fresh database works without manual steps.
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS readings (
-    id          BIGSERIAL PRIMARY KEY,
-    device      TEXT             NOT NULL,
-    temperature DOUBLE PRECISION NOT NULL,
-    humidity    DOUBLE PRECISION NOT NULL,
-    source      TEXT             NOT NULL DEFAULT 'sensor'
-                CHECK (source IN ('sensor', 'test')),
-    received_at TIMESTAMPTZ      NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS readings_device_time ON readings (device, received_at DESC);
-CREATE INDEX IF NOT EXISTS readings_time ON readings (received_at DESC);
-"""
-
-
-def connect():
-    return psycopg.connect(
-        host=os.environ.get("POSTGRES_HOST", "db"),
-        port=int(os.environ.get("POSTGRES_PORT", "5432")),
-        dbname=os.environ["POSTGRES_DB"],
-        user=os.environ["POSTGRES_USER"],
-        password=os.environ["POSTGRES_PASSWORD"],
-        connect_timeout=5,
-        row_factory=dict_row,
-    )
 
 
 @asynccontextmanager
@@ -48,8 +24,7 @@ async def lifespan(app):
     # The database may still be starting; try for about 30 s before giving up.
     for attempt in range(15):
         try:
-            with connect() as conn:
-                conn.execute(SCHEMA)
+            create_schema()
             break
         except psycopg.OperationalError:
             if attempt == 14:
@@ -60,9 +35,14 @@ async def lifespan(app):
 
 app = FastAPI(title="Catering Sensor API", lifespan=lifespan)
 
-# Browsers may call the read endpoints only from these origins (comma-separated).
+# Browsers may call the API directly only from these origins (comma-separated). Sign-in uses a
+# bearer token, not cookies, so another site can't act for a signed-in user.
 origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET"], allow_headers=[])
+app.add_middleware(
+    CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST", "PATCH"], allow_headers=["Authorization", "Content-Type"]
+)
+app.include_router(auth.router)
+app.include_router(tracking.router)
 
 
 class Reading(BaseModel):
@@ -77,8 +57,8 @@ class Reading(BaseModel):
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request, exc):
-    # Do not return the submitted payload: it contains a secret.
-    fields = sorted({str(e["loc"][-1]) for e in exc.errors() if e.get("loc")} - {"key"})
+    # Do not return the submitted payload: it can contain a secret (device key, password).
+    fields = sorted({str(e["loc"][-1]) for e in exc.errors() if e.get("loc")} - {"key", "password", "current", "new"})
     return JSONResponse(
         status_code=422,
         content={"detail": "Invalid request", "fields": fields},

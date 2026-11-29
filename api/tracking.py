@@ -1,0 +1,260 @@
+"""Batch tracking: which meal batch is in which truck, trolley, fridge or cold room.
+
+Data loggers sign in on the dashboard's scan page and scan a batch label, then a unit label.
+Each scan is a row in "assignments"; a batch is wherever its newest row says.
+Reads are open (the operator dashboard has no sign-in); changes need a signed-in user.
+"""
+
+import re
+from datetime import datetime
+from typing import Literal
+
+import psycopg
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field, field_validator
+
+from auth import admin_user, current_user
+from db import connect
+
+router = APIRouter(prefix="/api")
+
+CODE = r"^[A-Z0-9][A-Z0-9_-]{0,39}$"  # what goes in the QR code; stored upper-case
+Kind = Literal["truck", "trolley", "fridge", "cold_room", "other"]
+
+
+def _upper(v):
+    return v.strip().upper() if isinstance(v, str) else v
+
+
+def _clean_code(code: str) -> str:
+    code = code.strip().upper()
+    if not re.match(CODE, code):
+        raise HTTPException(status_code=404, detail="Unknown code")
+    return code
+
+
+# ---- units (containers) ----
+
+class NewContainer(BaseModel):
+    code: str = Field(pattern=CODE)
+    name: str = Field(min_length=1, max_length=80)
+    kind: Kind
+    device: str | None = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+
+    _up = field_validator("code", mode="before")(_upper)
+
+
+class ContainerChange(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    kind: Kind | None = None
+    device: str | None = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9_-]*$")  # "" removes the sensor
+    active: bool | None = None
+
+
+CONTAINER_COLS = "code, name, kind, device, active, created_at"
+
+
+@router.get("/containers")
+def list_containers(include_inactive: bool = False):
+    where = "" if include_inactive else "WHERE active"
+    with connect() as conn:
+        return conn.execute(f"SELECT {CONTAINER_COLS} FROM containers {where} ORDER BY kind, name").fetchall()
+
+
+@router.post("/containers", status_code=201)
+def create_container(body: NewContainer, _: dict = Depends(admin_user)):
+    with connect() as conn:
+        row = conn.execute(
+            f"INSERT INTO containers (code, name, kind, device) VALUES (%s, %s, %s, %s) ON CONFLICT (code) DO NOTHING RETURNING {CONTAINER_COLS}",
+            (body.code, body.name.strip(), body.kind, body.device or None),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=409, detail="A unit with that code exists already")
+    return row
+
+
+@router.patch("/containers/{code}")
+def update_container(code: str, body: ContainerChange, _: dict = Depends(admin_user)):
+    changes = body.model_dump(exclude_unset=True)
+    if "device" in changes:
+        changes["device"] = changes["device"] or None
+    if "name" in changes:
+        changes["name"] = changes["name"].strip()
+    if not changes:
+        raise HTTPException(status_code=400, detail="Nothing to change")
+    sets = ", ".join(f"{k} = %s" for k in changes)  # keys come from the model, not the client
+    with connect() as conn:
+        row = conn.execute(f"UPDATE containers SET {sets} WHERE code = %s RETURNING {CONTAINER_COLS}", (*changes.values(), _clean_code(code))).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="No such unit")
+    return row
+
+
+# ---- batches ----
+
+class NewBatch(BaseModel):
+    code: str = Field(pattern=CODE)
+    meal: str = Field(min_length=1, max_length=120)
+    quantity: int | None = Field(default=None, gt=0, le=100000)
+    flight: str | None = Field(default=None, max_length=20)
+    expires_at: datetime | None = None
+
+    _up = field_validator("code", "flight", mode="before")(_upper)
+
+
+class BatchChange(BaseModel):
+    meal: str | None = Field(default=None, min_length=1, max_length=120)
+    quantity: int | None = Field(default=None, gt=0, le=100000)
+    flight: str | None = Field(default=None, max_length=20)
+    expires_at: datetime | None = None
+    active: bool | None = None
+
+    _up = field_validator("flight", mode="before")(_upper)
+
+
+# Each batch with where it is now (newest assignment) and who put it there
+BATCHES_SQL = """
+SELECT b.code, b.meal, b.quantity, b.flight, b.expires_at, b.active, b.created_at,
+       a.container, a.assigned_at, u.name AS assigned_by
+FROM batches b
+LEFT JOIN LATERAL (
+    SELECT container, assigned_at, user_id FROM assignments
+    WHERE batch = b.code ORDER BY assigned_at DESC, id DESC LIMIT 1
+) a ON true
+LEFT JOIN users u ON u.id = a.user_id
+"""
+
+
+@router.get("/batches")
+def list_batches(include_inactive: bool = False, container: str | None = Query(default=None, max_length=40)):
+    where, args = [], []
+    if not include_inactive:
+        where.append("b.active")
+    if container:
+        where.append("a.container = %s")
+        args.append(container.strip().upper())
+    sql = BATCHES_SQL + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY b.created_at DESC"
+    with connect() as conn:
+        return conn.execute(sql, args).fetchall()
+
+
+@router.get("/batches/{code}")
+def get_batch(code: str):
+    with connect() as conn:
+        row = conn.execute(BATCHES_SQL + " WHERE b.code = %s", (_clean_code(code),)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="No such batch")
+    return row
+
+
+@router.post("/batches", status_code=201)
+def create_batch(body: NewBatch, _: dict = Depends(admin_user)):
+    with connect() as conn:
+        row = conn.execute(
+            """
+            INSERT INTO batches (code, meal, quantity, flight, expires_at) VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (code) DO NOTHING RETURNING code
+            """,
+            (body.code, body.meal.strip(), body.quantity, body.flight or None, body.expires_at),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=409, detail="A batch with that code exists already")
+        return conn.execute(BATCHES_SQL + " WHERE b.code = %s", (body.code,)).fetchone()
+
+
+@router.patch("/batches/{code}")
+def update_batch(code: str, body: BatchChange, _: dict = Depends(admin_user)):
+    changes = body.model_dump(exclude_unset=True)
+    if "meal" in changes:
+        changes["meal"] = changes["meal"].strip()
+    if "flight" in changes:
+        changes["flight"] = changes["flight"] or None
+    if not changes:
+        raise HTTPException(status_code=400, detail="Nothing to change")
+    sets = ", ".join(f"{k} = %s" for k in changes)  # keys come from the model, not the client
+    code = _clean_code(code)
+    with connect() as conn:
+        if not conn.execute(f"UPDATE batches SET {sets} WHERE code = %s RETURNING code", (*changes.values(), code)).fetchone():
+            raise HTTPException(status_code=404, detail="No such batch")
+        return conn.execute(BATCHES_SQL + " WHERE b.code = %s", (code,)).fetchone()
+
+
+# ---- assignments (the scans) ----
+
+class Assign(BaseModel):
+    batch: str = Field(min_length=1, max_length=40)
+    container: str | None = Field(default=None, max_length=40)  # null = take the batch out of its unit
+
+    _up = field_validator("batch", "container", mode="before")(_upper)
+
+
+@router.post("/assignments", status_code=201)
+def assign(body: Assign, user: dict = Depends(current_user)):
+    """Put a batch in a unit (or move it from the one it is in). Any signed-in user."""
+    with connect() as conn:
+        # Lock the batch row so two scans of the same batch at once are recorded one after the other
+        batch = conn.execute("SELECT code, active FROM batches WHERE code = %s FOR UPDATE", (body.batch,)).fetchone()
+        if not batch:
+            raise HTTPException(status_code=404, detail=f"Batch {body.batch} is not registered")
+        if not batch["active"]:
+            raise HTTPException(status_code=409, detail=f"Batch {body.batch} is closed")
+        if body.container:
+            unit = conn.execute("SELECT code, active FROM containers WHERE code = %s", (body.container,)).fetchone()
+            if not unit:
+                raise HTTPException(status_code=404, detail=f"Unit {body.container} is not registered")
+            if not unit["active"]:
+                raise HTTPException(status_code=409, detail=f"Unit {body.container} is out of service")
+
+        prev = conn.execute(
+            "SELECT container FROM assignments WHERE batch = %s ORDER BY assigned_at DESC, id DESC LIMIT 1", (body.batch,)
+        ).fetchone()
+        previous = prev["container"] if prev else None
+        if prev and previous == body.container:
+            raise HTTPException(status_code=409, detail=f"Batch {body.batch} is already {'in ' + previous if previous else 'out of any unit'}")
+        if not prev and body.container is None:
+            raise HTTPException(status_code=409, detail=f"Batch {body.batch} is not in any unit")
+
+        row = conn.execute(
+            "INSERT INTO assignments (batch, container, user_id) VALUES (%s, %s, %s) RETURNING id, batch, container, assigned_at",
+            (body.batch, body.container, user["id"]),
+        ).fetchone()
+    return {**row, "previous": previous, "assigned_by": user["name"]}
+
+
+@router.get("/assignments")
+def list_assignments(
+    batch: str | None = Query(default=None, max_length=40),
+    container: str | None = Query(default=None, max_length=40),
+    since: datetime | None = None,
+    limit: int = Query(default=100, ge=1, le=1000),
+):
+    """The scans, newest first. Filter by batch, unit (moves in or out of it) and/or time."""
+    where, args = [], []
+    if batch:
+        where.append("a.batch = %s")
+        args.append(batch.strip().upper())
+    if container:
+        where.append("(a.container = %s OR prev.container = %s)")
+        args += [container.strip().upper()] * 2
+    if since:
+        where.append("a.assigned_at > %s")
+        args.append(since)
+    sql = """
+        SELECT a.id, a.batch, b.meal, a.container, prev.container AS previous, a.assigned_at, u.name AS assigned_by
+        FROM assignments a
+        JOIN batches b ON b.code = a.batch
+        JOIN users u ON u.id = a.user_id
+        LEFT JOIN LATERAL (
+            SELECT container FROM assignments p
+            WHERE p.batch = a.batch AND (p.assigned_at, p.id) < (a.assigned_at, a.id)
+            ORDER BY p.assigned_at DESC, p.id DESC LIMIT 1
+        ) prev ON true
+    """
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY a.assigned_at DESC, a.id DESC LIMIT %s"
+    with connect() as conn:
+        try:
+            return conn.execute(sql, (*args, limit)).fetchall()
+        except psycopg.errors.DataError:
+            raise HTTPException(status_code=400, detail="Invalid filter")

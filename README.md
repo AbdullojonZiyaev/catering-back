@@ -1,7 +1,7 @@
 # Catering Sensor API
 
-FastAPI + PostgreSQL service that stores readings from the sensor units and serves them to the dashboard
-(`../dashboard`, page **Sensor readings**).
+FastAPI + PostgreSQL service that stores readings from the sensor units, and which meal batch is in which
+truck, trolley, fridge or cold room (batch tracking). The dashboard (`../dashboard`) shows both.
 
 ## Run
 
@@ -10,8 +10,21 @@ cp .env.example .env      # then set your own passwords and key
 docker compose up --build
 ```
 
-The API listens on `http://127.0.0.1:8000` (interactive docs at `/docs`). The `readings` table is created
-automatically on start-up.
+The API listens on `http://127.0.0.1:8000` (interactive docs at `/docs`). The tables are created
+automatically on start-up (existing data is kept).
+
+### First admin account
+
+Accounts are made by an admin, so the first one is made on the server:
+
+```bash
+docker compose exec api python manage.py create-user admin --name "Your Name" --role admin
+docker compose exec api python manage.py set-password ali     # forgotten password / unlock
+docker compose exec api python manage.py list-users
+```
+
+It asks for the password. After that, admins add the data logger accounts in the dashboard
+(**Batch tracking → Manage**).
 
 ## Endpoints
 
@@ -21,6 +34,28 @@ automatically on start-up.
 | POST | `/api/readings` | Store one reading. Device key in the body (`"key"`) or the `X-Device-Key` header |
 | GET | `/api/readings` | Newest readings first. Query: `device`, `since` (ISO time), `limit` (1–5000, default 200), `include_test` |
 | GET | `/api/devices` | Each device with its latest reading, last-seen time and reading count |
+
+Batch tracking (`tracking.py`, `auth.py`). Reads are open; 🔒 = signed in (`Authorization: Bearer <token>`),
+🔒A = admin.
+
+| Method | Path | What it does |
+|---|---|---|
+| POST | `/api/auth/login` | `{username, password}` → `{token, expires_at, user}`. Session lasts 12 h. 5 wrong passwords lock the account for 5 min |
+| POST | `/api/auth/logout` | 🔒 End the session |
+| GET | `/api/auth/me` | 🔒 Who is signed in |
+| POST | `/api/auth/password` | 🔒 `{current, new}` change your own password |
+| GET / POST | `/api/users` | 🔒A List / add accounts `{username, name, role: logger\|admin, password}` |
+| PATCH | `/api/users/{username}` | 🔒A Change `name`, `role`, `active`, `password` (disabling or resetting signs them out) |
+| GET | `/api/containers` | Units (trucks, trolleys, fridges, cold rooms). `include_inactive=true` for out-of-service ones |
+| POST / PATCH | `/api/containers`, `/api/containers/{code}` | 🔒A Add `{code, name, kind, device?}` / change. `device` = the sensor ID in `readings` fitted to it |
+| GET | `/api/batches` | Batches with where each is now (`container`, `assigned_at`, `assigned_by`). Query: `container`, `include_inactive` |
+| GET | `/api/batches/{code}` | One batch |
+| POST / PATCH | `/api/batches`, `/api/batches/{code}` | 🔒A Add `{code, meal, quantity?, flight?, expires_at?}` / change (`active: false` closes it) |
+| POST | `/api/assignments` | 🔒 `{batch, container}` put a batch in a unit, or move it (`container: null` takes it out). Returns `previous` |
+| GET | `/api/assignments` | Scan history, newest first, with `previous` unit and who scanned. Query: `batch`, `container`, `since`, `limit` |
+
+Codes (batch and unit) are 1–40 of `A–Z 0–9 - _` and stored upper-case. The QR labels hold a link to the
+dashboard's scan page, e.g. `https://<server>/#/scan?batch=B-1042`.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/readings \
@@ -34,10 +69,12 @@ curl -X POST http://127.0.0.1:8000/api/readings \
 ## Notes
 
 - `.env` holds secrets and is ignored by git. Only `.env.example` is committed.
-- The read endpoints have no login yet; the API is only reachable from the same machine (`127.0.0.1`).
-  Add authentication before exposing it on a network.
+- The read endpoints have no login (the operator dashboard reads them without signing in). Through the
+  dashboard's nginx they are public, including batch codes and the names of the people who scanned.
+  Limit who can reach the server (AWS security group) if that matters.
+- Passwords are stored as scrypt hashes; session tokens only as SHA-256 hashes.
 - The API also joins the Docker network `catering` (created by this compose project). The dashboard's nginx
-  joins it too and forwards its `/backend/*` GET requests to `http://api:8000`, so start this project first.
+  joins it too and forwards its `/backend/*` requests to `http://api:8000`, so start this project first.
 - `CORS_ORIGINS` lists the browser origins allowed to call the API directly (default: the dashboard dev
   server). Not needed when the dashboard's dev server forwards `/backend` to the API.
 - The stored format is one temperature and humidity per device, timed when the server receives it. The
