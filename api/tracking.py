@@ -1,6 +1,8 @@
-"""Batch tracking: which meal batch is in which truck, trolley, fridge or cold room.
+"""Batch tracking: ingredient lots, production batches and meal batches, what each was made from,
+and which truck, trolley, fridge or cold room each one is in.
 
-Data loggers sign in on the dashboard's scan page and scan a batch label, then a unit label.
+Data loggers sign in on the dashboard's scan page. They register batches (scanning the labels of
+what each was made from) and scan a batch label, then a unit label, to move it.
 Each scan is a row in "assignments"; a batch is wherever its newest row says.
 Reads are open (the operator dashboard has no sign-in); changes need a signed-in user.
 """
@@ -90,21 +92,43 @@ def update_container(code: str, body: ContainerChange, _: dict = Depends(admin_u
     return row
 
 
-# ---- batches ----
+# ---- batches: ingredient lots, production batches, meal batches ----
+
+Stage = Literal["ingredient", "production", "meal"]
+# What each stage is made from
+INPUT_STAGE = {"production": "ingredient", "meal": "production"}
+STAGE_NAME = {"ingredient": "an ingredient lot", "production": "a production batch", "meal": "a meal batch"}
+STAGE_PLURAL = {"ingredient": "ingredient lots", "production": "production batches"}
+
+
+class Input(BaseModel):
+    code: str = Field(min_length=1, max_length=40)
+    amount: float | None = Field(default=None, gt=0, le=1e6)  # in the input's quantity_unit
+
+    _up = field_validator("code", mode="before")(_upper)
+
 
 class NewBatch(BaseModel):
     code: str = Field(pattern=CODE)
-    meal: str = Field(min_length=1, max_length=120)
-    quantity: int | None = Field(default=None, gt=0, le=100000)
+    stage: Stage = "meal"
+    name: str = Field(min_length=1, max_length=120)
+    quantity: float | None = Field(default=None, gt=0, le=1e6)
+    quantity_unit: str | None = Field(default=None, max_length=12)
+    supplier: str | None = Field(default=None, max_length=120)
+    supplier_lot: str | None = Field(default=None, max_length=60)
     flight: str | None = Field(default=None, max_length=20)
     expires_at: datetime | None = None
+    inputs: list[Input] = Field(default=[], max_length=50)
 
     _up = field_validator("code", "flight", mode="before")(_upper)
 
 
 class BatchChange(BaseModel):
-    meal: str | None = Field(default=None, min_length=1, max_length=120)
-    quantity: int | None = Field(default=None, gt=0, le=100000)
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    quantity: float | None = Field(default=None, gt=0, le=1e6)
+    quantity_unit: str | None = Field(default=None, max_length=12)
+    supplier: str | None = Field(default=None, max_length=120)
+    supplier_lot: str | None = Field(default=None, max_length=60)
     flight: str | None = Field(default=None, max_length=20)
     expires_at: datetime | None = None
     active: bool | None = None
@@ -112,10 +136,20 @@ class BatchChange(BaseModel):
     _up = field_validator("flight", mode="before")(_upper)
 
 
-# Each batch with where it is now (newest assignment) and who put it there
+class NewInputs(BaseModel):
+    inputs: list[Input] = Field(min_length=1, max_length=50)
+
+
+# Each batch with where it is now (newest assignment), who put it there,
+# what it was made from (inputs) and what it went into (used_in)
 BATCHES_SQL = """
-SELECT b.code, b.meal, b.quantity, b.flight, b.expires_at, b.active, b.created_at,
-       a.container, a.assigned_at, u.name AS assigned_by
+SELECT b.code, b.stage, b.name, b.quantity, b.quantity_unit, b.supplier, b.supplier_lot, b.flight,
+       b.expires_at, b.active, b.created_at,
+       a.container, a.assigned_at, u.name AS assigned_by,
+       COALESCE((SELECT json_agg(json_build_object('code', i.input, 'amount', i.amount) ORDER BY i.created_at, i.input)
+                 FROM batch_inputs i WHERE i.batch = b.code), '[]') AS inputs,
+       COALESCE((SELECT json_agg(o.batch ORDER BY o.created_at, o.batch)
+                 FROM batch_inputs o WHERE o.input = b.code), '[]') AS used_in
 FROM batches b
 LEFT JOIN LATERAL (
     SELECT container, assigned_at, user_id FROM assignments
@@ -125,14 +159,26 @@ LEFT JOIN users u ON u.id = a.user_id
 """
 
 
+def _blank(v):
+    v = v.strip() if isinstance(v, str) else v
+    return v or None
+
+
 @router.get("/batches")
-def list_batches(include_inactive: bool = False, container: str | None = Query(default=None, max_length=40)):
+def list_batches(
+    include_inactive: bool = False,
+    container: str | None = Query(default=None, max_length=40),
+    stage: Stage | None = None,
+):
     where, args = [], []
     if not include_inactive:
         where.append("b.active")
     if container:
         where.append("a.container = %s")
         args.append(container.strip().upper())
+    if stage:
+        where.append("b.stage = %s")
+        args.append(stage)
     sql = BATCHES_SQL + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY b.created_at DESC"
     with connect() as conn:
         return conn.execute(sql, args).fetchall()
@@ -147,28 +193,76 @@ def get_batch(code: str):
     return row
 
 
+def _add_inputs(conn, code: str, stage: str, inputs: list[Input], user_id: int):
+    """Link inputs to a batch, checking each is a registered, open batch of the stage before."""
+    want = INPUT_STAGE.get(stage)
+    if inputs and not want:
+        raise HTTPException(status_code=422, detail="An ingredient lot is not made from other batches")
+    seen = set()
+    for inp in inputs:
+        if inp.code in seen:
+            raise HTTPException(status_code=422, detail=f"{inp.code} is listed twice")
+        seen.add(inp.code)
+        row = conn.execute("SELECT stage, active FROM batches WHERE code = %s", (inp.code,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"{inp.code} is not registered")
+        if row["stage"] != want:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{inp.code} is {STAGE_NAME[row['stage']]}. {STAGE_NAME[stage].capitalize()} is made from {STAGE_PLURAL[want]}.",
+            )
+        if not row["active"]:
+            raise HTTPException(status_code=409, detail=f"{inp.code} is closed")
+        done = conn.execute(
+            "INSERT INTO batch_inputs (batch, input, amount, user_id) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING input",
+            (code, inp.code, inp.amount, user_id),
+        ).fetchone()
+        if not done:
+            raise HTTPException(status_code=409, detail=f"{inp.code} is already linked to {code}")
+
+
 @router.post("/batches", status_code=201)
-def create_batch(body: NewBatch, _: dict = Depends(admin_user)):
+def create_batch(body: NewBatch, user: dict = Depends(current_user)):
+    """Register a batch, with what it was made from. Any signed-in user (data loggers do this on the scan page)."""
     with connect() as conn:
         row = conn.execute(
             """
-            INSERT INTO batches (code, meal, quantity, flight, expires_at) VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO batches (code, stage, name, quantity, quantity_unit, supplier, supplier_lot, flight, expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (code) DO NOTHING RETURNING code
             """,
-            (body.code, body.meal.strip(), body.quantity, body.flight or None, body.expires_at),
+            (
+                body.code, body.stage, body.name.strip(), body.quantity, _blank(body.quantity_unit),
+                _blank(body.supplier), _blank(body.supplier_lot), _blank(body.flight), body.expires_at,
+            ),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=409, detail="A batch with that code exists already")
+        # Inside the same transaction: a bad input undoes the whole registration
+        _add_inputs(conn, body.code, body.stage, body.inputs, user["id"])
         return conn.execute(BATCHES_SQL + " WHERE b.code = %s", (body.code,)).fetchone()
+
+
+@router.post("/batches/{code}/inputs", status_code=201)
+def add_inputs(code: str, body: NewInputs, user: dict = Depends(current_user)):
+    """Link more inputs to a batch registered earlier (e.g. one more ingredient lot). Any signed-in user."""
+    code = _clean_code(code)
+    with connect() as conn:
+        batch = conn.execute("SELECT stage FROM batches WHERE code = %s FOR UPDATE", (code,)).fetchone()
+        if not batch:
+            raise HTTPException(status_code=404, detail="No such batch")
+        _add_inputs(conn, code, batch["stage"], body.inputs, user["id"])
+        return conn.execute(BATCHES_SQL + " WHERE b.code = %s", (code,)).fetchone()
 
 
 @router.patch("/batches/{code}")
 def update_batch(code: str, body: BatchChange, _: dict = Depends(admin_user)):
     changes = body.model_dump(exclude_unset=True)
-    if "meal" in changes:
-        changes["meal"] = changes["meal"].strip()
-    if "flight" in changes:
-        changes["flight"] = changes["flight"] or None
+    if "name" in changes:
+        changes["name"] = changes["name"].strip()
+    for k in ("flight", "quantity_unit", "supplier", "supplier_lot"):
+        if k in changes:
+            changes[k] = _blank(changes[k])
     if not changes:
         raise HTTPException(status_code=400, detail="Nothing to change")
     sets = ", ".join(f"{k} = %s" for k in changes)  # keys come from the model, not the client
@@ -240,7 +334,7 @@ def list_assignments(
         where.append("a.assigned_at > %s")
         args.append(since)
     sql = """
-        SELECT a.id, a.batch, b.meal, a.container, prev.container AS previous, a.assigned_at, u.name AS assigned_by
+        SELECT a.id, a.batch, b.name, b.stage, a.container, prev.container AS previous, a.assigned_at, u.name AS assigned_by
         FROM assignments a
         JOIN batches b ON b.code = a.batch
         JOIN users u ON u.id = a.user_id

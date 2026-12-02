@@ -1,7 +1,8 @@
 # Catering Sensor API
 
-FastAPI + PostgreSQL service that stores readings from the sensor units, and which meal batch is in which
-truck, trolley, fridge or cold room (batch tracking). The dashboard (`../dashboard`) shows both.
+FastAPI + PostgreSQL service that stores readings from the sensor units, and batch tracking: ingredient lots,
+production batches and meal batches, what each was made from, and which truck, trolley, fridge or cold room
+each one is in. The dashboard (`../dashboard`) shows both.
 
 ## Run
 
@@ -48,14 +49,32 @@ Batch tracking (`tracking.py`, `auth.py`). Reads are open; 🔒 = signed in (`Au
 | PATCH | `/api/users/{username}` | 🔒A Change `name`, `role`, `active`, `password` (disabling or resetting signs them out) |
 | GET | `/api/containers` | Units (trucks, trolleys, fridges, cold rooms). `include_inactive=true` for out-of-service ones |
 | POST / PATCH | `/api/containers`, `/api/containers/{code}` | 🔒A Add `{code, name, kind, device?}` / change. `device` = the sensor ID in `readings` fitted to it |
-| GET | `/api/batches` | Batches with where each is now (`container`, `assigned_at`, `assigned_by`). Query: `container`, `include_inactive` |
+| GET | `/api/batches` | Batches with where each is now (`container`, `assigned_at`, `assigned_by`), what each was made from (`inputs: [{code, amount}]`) and went into (`used_in: [codes]`). Query: `stage`, `container`, `include_inactive` |
 | GET | `/api/batches/{code}` | One batch |
-| POST / PATCH | `/api/batches`, `/api/batches/{code}` | 🔒A Add `{code, meal, quantity?, flight?, expires_at?}` / change (`active: false` closes it) |
+| POST | `/api/batches` | 🔒 Register `{code, stage, name, quantity?, quantity_unit?, supplier?, supplier_lot?, flight?, expires_at?, inputs?: [{code, amount?}]}`. A bad input undoes the whole registration |
+| POST | `/api/batches/{code}/inputs` | 🔒 Link more inputs later `{inputs: [{code, amount?}]}` |
+| PATCH | `/api/batches/{code}` | 🔒A Change the details (`active: false` closes it). The stage can't change |
 | POST | `/api/assignments` | 🔒 `{batch, container}` put a batch in a unit, or move it (`container: null` takes it out). Returns `previous` |
 | GET | `/api/assignments` | Scan history, newest first, with `previous` unit and who scanned. Query: `batch`, `container`, `since`, `limit` |
 
+The three stages (`stage`), as in the process flow:
+
+| Stage | Is | Made from | Example |
+|---|---|---|---|
+| `ingredient` | an ingredient lot received from a supplier (`supplier`, `supplier_lot`) | nothing | L-1, 20 kg chicken breast |
+| `production` | a dish cooked in the kitchen | ingredient lots | P-1, 15 kg grilled chicken |
+| `meal` | meals assembled for a flight (`flight`) | production batches | M-1, 120 chicken & rice meals |
+
+The API refuses other links (a meal made straight from a lot, a lot made from anything), closed or unknown
+inputs, and the same input twice, so traces only go one way and can't loop. `amount` is optional and in the
+input's `quantity_unit`. Any stage can be scanned into a unit. Links can't be removed (audit trail).
+
 Codes (batch and unit) are 1–40 of `A–Z 0–9 - _` and stored upper-case. The QR labels hold a link to the
-dashboard's scan page, e.g. `https://<server>/#/scan?batch=B-1042`.
+dashboard's scan page, e.g. `https://<server>/#/scan?batch=M-1042`.
+
+**Upgrading an existing database:** on start-up the API renames `batches.meal` to `name`, adds the new
+columns and makes `quantity` a decimal. Existing batches become meal batches (`stage = 'meal'`). Nothing is
+deleted.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/readings \

@@ -48,15 +48,56 @@ CREATE TABLE IF NOT EXISTS containers (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Three stages, as in the process flow:
+--   ingredient  an ingredient lot received from a supplier          (e.g. 20 kg chicken breast)
+--   production  a dish cooked from ingredient lots                  (e.g. 15 kg grilled chicken)
+--   meal        a meal assembled from production batches, for a flight (e.g. 120 chicken + rice meals)
+-- Any stage can be scanned into a unit. "quantity_unit" says what quantity counts (kg, L, pcs, meals).
 CREATE TABLE IF NOT EXISTS batches (
-    code       TEXT        PRIMARY KEY,
-    meal       TEXT        NOT NULL,
-    quantity   INTEGER     CHECK (quantity > 0),
-    flight     TEXT,
-    expires_at TIMESTAMPTZ,
-    active     BOOLEAN     NOT NULL DEFAULT true,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    code          TEXT             PRIMARY KEY,
+    stage         TEXT             NOT NULL DEFAULT 'meal' CHECK (stage IN ('ingredient', 'production', 'meal')),
+    name          TEXT             NOT NULL,
+    quantity      DOUBLE PRECISION CHECK (quantity > 0),
+    quantity_unit TEXT,
+    supplier      TEXT,
+    supplier_lot  TEXT,
+    flight        TEXT,
+    expires_at    TIMESTAMPTZ,
+    active        BOOLEAN          NOT NULL DEFAULT true,
+    created_at    TIMESTAMPTZ      NOT NULL DEFAULT now()
 );
+
+-- Databases made before the three stages: one meal-only batches table. Bring it up to date.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'batches' AND column_name = 'meal') THEN
+        ALTER TABLE batches RENAME COLUMN meal TO name;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'batches' AND column_name = 'stage') THEN
+        ALTER TABLE batches ADD COLUMN stage TEXT NOT NULL DEFAULT 'meal' CHECK (stage IN ('ingredient', 'production', 'meal'));
+        ALTER TABLE batches ADD COLUMN quantity_unit TEXT;
+        ALTER TABLE batches ADD COLUMN supplier TEXT;
+        ALTER TABLE batches ADD COLUMN supplier_lot TEXT;
+        UPDATE batches SET quantity_unit = 'meals' WHERE quantity IS NOT NULL;
+    END IF;
+    IF (SELECT data_type FROM information_schema.columns WHERE table_name = 'batches' AND column_name = 'quantity') = 'integer' THEN
+        ALTER TABLE batches ALTER COLUMN quantity TYPE DOUBLE PRECISION;
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS batches_stage ON batches (stage, created_at DESC);
+
+-- What each batch was made from: production <- ingredient lots, meal <- production batches.
+-- "amount" (optional) is in the input's quantity_unit, e.g. 4 (kg) of lot L-12.
+CREATE TABLE IF NOT EXISTS batch_inputs (
+    batch      TEXT             NOT NULL REFERENCES batches (code),
+    input      TEXT             NOT NULL REFERENCES batches (code),
+    amount     DOUBLE PRECISION CHECK (amount > 0),
+    user_id    BIGINT           NOT NULL REFERENCES users (id),
+    created_at TIMESTAMPTZ      NOT NULL DEFAULT now(),
+    PRIMARY KEY (batch, input),
+    CHECK (batch <> input)
+);
+CREATE INDEX IF NOT EXISTS batch_inputs_input ON batch_inputs (input);
 
 -- Every scan. A batch is in the container of its newest row; container NULL = taken out of any unit.
 CREATE TABLE IF NOT EXISTS assignments (
