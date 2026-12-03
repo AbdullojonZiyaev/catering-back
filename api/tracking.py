@@ -8,12 +8,12 @@ Reads are open (the operator dashboard has no sign-in); changes need a signed-in
 """
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from auth import admin_user, current_user
 from db import connect
@@ -26,6 +26,18 @@ Kind = Literal["truck", "trolley", "fridge", "cold_room", "other"]
 
 def _upper(v):
     return v.strip().upper() if isinstance(v, str) else v
+
+
+def _strip(v):
+    """Trim text; blank optional text counts as not given."""
+    if isinstance(v, str):
+        v = " ".join(v.split())
+    return v
+
+
+def _flight(v):
+    # "ek 202" -> "EK202"
+    return "".join(v.split()).upper() if isinstance(v, str) else v
 
 
 def _clean_code(code: str) -> str:
@@ -44,6 +56,7 @@ class NewContainer(BaseModel):
     device: str | None = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
 
     _up = field_validator("code", mode="before")(_upper)
+    _st = field_validator("name", "device", mode="before")(_strip)
 
 
 class ContainerChange(BaseModel):
@@ -51,6 +64,8 @@ class ContainerChange(BaseModel):
     kind: Kind | None = None
     device: str | None = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9_-]*$")  # "" removes the sensor
     active: bool | None = None
+
+    _st = field_validator("name", "device", mode="before")(_strip)
 
 
 CONTAINER_COLS = "code, name, kind, device, active, created_at, closed_at, closed_by"
@@ -124,11 +139,32 @@ Stage = Literal["ingredient", "production", "meal"]
 INPUT_STAGE = {"production": "ingredient", "meal": "production"}
 STAGE_NAME = {"ingredient": "an ingredient lot", "production": "a production batch", "meal": "a meal batch"}
 STAGE_PLURAL = {"ingredient": "ingredient lots", "production": "production batches"}
+# What a quantity of each stage can be counted in; counted units take whole numbers only
+STAGE_UNITS = {"ingredient": ("kg", "L", "pcs"), "production": ("kg", "L", "portions"), "meal": ("meals",)}
+WHOLE_UNITS = {"pcs", "portions", "meals"}
+FLIGHT = r"^[A-Z0-9]{2}[0-9]{1,4}[A-Z]?$"  # EK202, FZ1234, 6E21
+MAX_QTY = 1e6
+MAX_SHELF = timedelta(days=3650)
+
+
+def _fmt(x: float) -> str:
+    return f"{x:g}"
+
+
+def _check_quantity(quantity, unit, stage):
+    if quantity is None:
+        return
+    if not unit:
+        raise ValueError("Give the unit of the quantity (kg, L, ...)")
+    if unit not in STAGE_UNITS[stage]:
+        raise ValueError(f"{STAGE_NAME[stage].capitalize()} is counted in {', '.join(STAGE_UNITS[stage])}, not {unit}")
+    if unit in WHOLE_UNITS and quantity != int(quantity):
+        raise ValueError(f"Quantity in {unit} must be a whole number")
 
 
 class Input(BaseModel):
     code: str = Field(min_length=1, max_length=40)
-    amount: float | None = Field(default=None, gt=0, le=1e6)  # in the input's quantity_unit
+    amount: float | None = Field(default=None, gt=0, le=MAX_QTY, allow_inf_nan=False)  # in the input's quantity_unit
 
     _up = field_validator("code", mode="before")(_upper)
 
@@ -137,7 +173,7 @@ class NewBatch(BaseModel):
     code: str = Field(pattern=CODE)
     stage: Stage = "meal"
     name: str = Field(min_length=1, max_length=120)
-    quantity: float | None = Field(default=None, gt=0, le=1e6)
+    quantity: float | None = Field(default=None, gt=0, le=MAX_QTY, allow_inf_nan=False)
     quantity_unit: str | None = Field(default=None, max_length=12)
     supplier: str | None = Field(default=None, max_length=120)
     supplier_lot: str | None = Field(default=None, max_length=60)
@@ -145,20 +181,44 @@ class NewBatch(BaseModel):
     expires_at: datetime | None = None
     inputs: list[Input] = Field(default=[], max_length=50)
 
-    _up = field_validator("code", "flight", mode="before")(_upper)
+    _up = field_validator("code", mode="before")(_upper)
+    _fl = field_validator("flight", mode="before")(_flight)
+    _st = field_validator("name", "quantity_unit", "supplier", "supplier_lot", mode="before")(_strip)
+
+    @model_validator(mode="after")
+    def _check(self):
+        _check_quantity(self.quantity, self.quantity_unit, self.stage)
+        if self.quantity is None:
+            self.quantity_unit = None
+        # Fields that belong to another stage are dropped
+        if self.stage != "ingredient":
+            self.supplier = self.supplier_lot = None
+        if self.stage != "meal":
+            self.flight = None
+        if self.flight and not re.match(FLIGHT, self.flight):
+            raise ValueError("Flight should look like EK202: the airline code, then the flight number")
+        if self.expires_at:
+            at = self.expires_at if self.expires_at.tzinfo else self.expires_at.replace(tzinfo=timezone.utc)
+            now = datetime.now(timezone.utc)
+            if at < now - timedelta(minutes=5):
+                raise ValueError("The use-by is in the past: food past its use-by can't be registered")
+            if at > now + MAX_SHELF:
+                raise ValueError("The use-by is more than 10 years away: check the date")
+        return self
 
 
 class BatchChange(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
-    quantity: float | None = Field(default=None, gt=0, le=1e6)
+    quantity: float | None = Field(default=None, gt=0, le=MAX_QTY, allow_inf_nan=False)
     quantity_unit: str | None = Field(default=None, max_length=12)
     supplier: str | None = Field(default=None, max_length=120)
     supplier_lot: str | None = Field(default=None, max_length=60)
-    flight: str | None = Field(default=None, max_length=20)
+    flight: str | None = Field(default=None, max_length=20, pattern=FLIGHT)
     expires_at: datetime | None = None
     active: bool | None = None
 
-    _up = field_validator("flight", mode="before")(_upper)
+    _fl = field_validator("flight", mode="before")(_flight)
+    _st = field_validator("name", "quantity_unit", "supplier", "supplier_lot", mode="before")(_strip)
 
 
 class NewInputs(BaseModel):
@@ -174,7 +234,8 @@ SELECT b.code, b.stage, b.name, b.quantity, b.quantity_unit, b.supplier, b.suppl
        COALESCE((SELECT json_agg(json_build_object('code', i.input, 'amount', i.amount) ORDER BY i.created_at, i.input)
                  FROM batch_inputs i WHERE i.batch = b.code), '[]') AS inputs,
        COALESCE((SELECT json_agg(o.batch ORDER BY o.created_at, o.batch)
-                 FROM batch_inputs o WHERE o.input = b.code), '[]') AS used_in
+                 FROM batch_inputs o WHERE o.input = b.code), '[]') AS used_in,
+       (SELECT sum(o.amount) FROM batch_inputs o WHERE o.input = b.code) AS used_amount
 FROM batches b
 LEFT JOIN LATERAL (
     SELECT container, assigned_at, user_id FROM assignments
@@ -228,7 +289,9 @@ def _add_inputs(conn, code: str, stage: str, inputs: list[Input], user_id: int):
         if inp.code in seen:
             raise HTTPException(status_code=422, detail=f"{inp.code} is listed twice")
         seen.add(inp.code)
-        row = conn.execute("SELECT stage, active FROM batches WHERE code = %s", (inp.code,)).fetchone()
+        row = conn.execute(
+            "SELECT stage, active, quantity, quantity_unit, expires_at, expires_at < now() AS expired FROM batches WHERE code = %s FOR UPDATE", (inp.code,)
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail=f"{inp.code} is not registered")
         if row["stage"] != want:
@@ -238,6 +301,24 @@ def _add_inputs(conn, code: str, stage: str, inputs: list[Input], user_id: int):
             )
         if not row["active"]:
             raise HTTPException(status_code=409, detail=f"{inp.code} is closed")
+        if row["expired"]:
+            raise HTTPException(status_code=409, detail=f"{inp.code} expired on {row['expires_at']:%d %b %Y, %H:%M}. Expired food can't be used.")
+        if row["quantity"] is not None:
+            used = conn.execute("SELECT COALESCE(sum(amount), 0) AS n FROM batch_inputs WHERE input = %s", (inp.code,)).fetchone()["n"]
+            if used >= row["quantity"] - 1e-9:
+                raise HTTPException(status_code=409, detail=f"All of {inp.code} is used up: its {_fmt(row['quantity'])} {row['quantity_unit'] or ''} went into other batches")
+        if inp.amount is not None:
+            unit = row["quantity_unit"] or ""
+            if unit in WHOLE_UNITS and inp.amount != int(inp.amount):
+                raise HTTPException(status_code=422, detail=f"The amount of {inp.code} is in {unit}: use a whole number")
+            if row["quantity"] is not None:
+                used = conn.execute("SELECT COALESCE(sum(amount), 0) AS n FROM batch_inputs WHERE input = %s", (inp.code,)).fetchone()["n"]
+                left = row["quantity"] - used
+                if inp.amount > left + 1e-9:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Only {_fmt(max(left, 0))} {unit} of {inp.code} is left ({_fmt(row['quantity'])} {unit}, {_fmt(used)} {unit} already used), not {_fmt(inp.amount)} {unit}",
+                    )
         done = conn.execute(
             "INSERT INTO batch_inputs (batch, input, amount, user_id) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING input",
             (code, inp.code, inp.amount, user_id),
@@ -294,6 +375,18 @@ def update_batch(code: str, body: BatchChange, user: dict = Depends(admin_user))
     sets = ", ".join(f"{k} = %s" for k in changes)  # keys come from the model, not the client
     code = _clean_code(code)
     with connect() as conn:
+        old = conn.execute("SELECT stage, quantity, quantity_unit FROM batches WHERE code = %s FOR UPDATE", (code,)).fetchone()
+        if not old:
+            raise HTTPException(status_code=404, detail="No such batch")
+        if "quantity" in changes or "quantity_unit" in changes:
+            try:
+                _check_quantity(changes.get("quantity", old["quantity"]), changes.get("quantity_unit", old["quantity_unit"]), old["stage"])
+            except ValueError as e:
+                raise HTTPException(status_code=422, detail=str(e))
+        if changes.get("flight") and old["stage"] != "meal":
+            raise HTTPException(status_code=422, detail="Only meal batches have a flight")
+        if (changes.get("supplier") or changes.get("supplier_lot")) and old["stage"] != "ingredient":
+            raise HTTPException(status_code=422, detail="Only ingredient lots have a supplier")
         if not conn.execute(f"UPDATE batches SET {sets} WHERE code = %s RETURNING code", (*changes.values(), code)).fetchone():
             raise HTTPException(status_code=404, detail="No such batch")
         return conn.execute(BATCHES_SQL + " WHERE b.code = %s", (code,)).fetchone()

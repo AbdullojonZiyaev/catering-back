@@ -50,7 +50,7 @@ Batch tracking (`tracking.py`, `auth.py`). Reads are open; 🔒 = signed in (`Au
 | GET | `/api/containers` | Units (trucks, trolleys, fridges, cold rooms). `include_inactive=true` for out-of-service ones |
 | POST / PATCH | `/api/containers`, `/api/containers/{code}` | 🔒A Add `{code, name, kind, device?}` / change. `device` = the sensor ID in `readings` fitted to it. `active: false` takes it out of service and records `closed_at`, `closed_by` |
 | DELETE | `/api/containers/{code}` | 🔒A Remove a unit added by mistake. Refused (409) once anything was scanned into it: take it out of service instead |
-| GET | `/api/batches` | Batches with where each is now (`container`, `assigned_at`, `assigned_by`), what each was made from (`inputs: [{code, amount}]`) and went into (`used_in: [codes]`). Query: `stage`, `container`, `include_inactive` |
+| GET | `/api/batches` | Batches with where each is now (`container`, `assigned_at`, `assigned_by`), what each was made from (`inputs: [{code, amount}]`) and went into (`used_in: [codes]`, `used_amount`: the amounts given, summed). Query: `stage`, `container`, `include_inactive` |
 | GET | `/api/batches/{code}` | One batch |
 | POST | `/api/batches` | 🔒 Register `{code, stage, name, quantity?, quantity_unit?, supplier?, supplier_lot?, flight?, expires_at?, inputs?: [{code, amount?}]}`. A bad input undoes the whole registration |
 | POST | `/api/batches/{code}/inputs` | 🔒 Link more inputs later `{inputs: [{code, amount?}]}` |
@@ -70,6 +70,16 @@ The three stages (`stage`), as in the process flow:
 The API refuses other links (a meal made straight from a lot, a lot made from anything), closed or unknown
 inputs, and the same input twice, so traces only go one way and can't loop. `amount` is optional and in the
 input's `quantity_unit`. Any stage can be scanned into a unit. Links can't be removed (audit trail).
+
+**Validation** (422 with a plain-words `detail`, e.g. "Quantity must be more than 0"):
+
+- quantity and amounts: above 0, at most 1,000,000; whole numbers for `pcs`, `portions`, `meals`
+- `quantity_unit` must fit the stage: lots `kg`/`L`/`pcs`, production `kg`/`L`/`portions`, meals `meals`; needed when a quantity is given
+- an input's `amount` can't be more than what is left of it (its quantity minus the amounts already linked)
+- an input can't be expired (`expires_at` passed) or used up (amounts linked reach its quantity)
+- `flight` like `EK202` (spaces removed, upper-cased); only on meal batches. `supplier` / `supplier_lot` only on lots
+- `expires_at` on registration: not in the past, not more than 10 years away
+- names are trimmed and can't be blank; codes `A–Z 0–9 - _`; sensor IDs `A–Z a–z 0–9 - _`; usernames `a–z 0–9 . _ -` (2–40); passwords 8+
 
 Codes (batch and unit) are 1–40 of `A–Z 0–9 - _` and stored upper-case. The QR labels hold a link to the
 dashboard's scan page, e.g. `https://<server>/#/scan?batch=M-1042`.

@@ -55,13 +55,56 @@ class Reading(BaseModel):
     source: Literal["sensor", "test"] = "sensor"
 
 
+# Plain names for the fields in validation messages
+FIELD_NAMES = {
+    "code": "Code", "name": "Name", "quantity": "Quantity", "quantity_unit": "Unit", "amount": "Amount",
+    "supplier": "Supplier", "supplier_lot": "Supplier's lot number", "flight": "Flight", "expires_at": "Use-by",
+    "kind": "Type", "device": "Sensor device ID", "username": "Username", "password": "Password", "new": "New password",
+    "stage": "Stage", "inputs": "Inputs", "temperature": "Temperature", "humidity": "Humidity", "role": "Role",
+}
+
+
+def _explain(e: dict) -> str:
+    """One validation error in plain words. Never echoes the submitted value (it can be a secret)."""
+    loc = [str(x) for x in e.get("loc", ()) if not isinstance(x, int)]
+    field = FIELD_NAMES.get(loc[-1], loc[-1]) if loc and loc[-1] != "body" else "The request"
+    ctx = {k: (f"{v:g}" if isinstance(v, float) else v) for k, v in (e.get("ctx") or {}).items()}
+    t = e.get("type", "")
+    if t == "value_error":  # our own checks: the message is already written for people
+        return str((e.get("ctx") or {}).get("error") or e.get("msg", "")).removeprefix("Value error, ")
+    if t == "greater_than":
+        return f"{field} must be more than {ctx.get('gt')}"
+    if t == "greater_than_equal":
+        return f"{field} must be at least {ctx.get('ge')}"
+    if t in ("less_than_equal", "less_than"):
+        return f"{field} is too large (at most {ctx.get('le', ctx.get('lt'))})"
+    if t == "string_too_short":
+        return f"{field} can't be empty" if ctx.get("min_length") == 1 else f"{field} needs at least {ctx.get('min_length')} characters"
+    if t == "string_too_long":
+        return f"{field} is too long (at most {ctx.get('max_length')} characters)"
+    if t == "too_long":
+        return f"Too many {field.lower()} (at most {ctx.get('max_length')})"
+    if t == "string_pattern_mismatch":
+        return f"{field} has characters that are not allowed"
+    if t == "literal_error":
+        return f"{field} must be one of {ctx.get('expected')}"
+    if t == "missing":
+        return f"{field} is missing"
+    if t.startswith(("float", "int", "finite")):
+        return f"{field} must be a number"
+    if t.startswith("datetime"):
+        return f"{field} must be a date and time"
+    return f"{field} is not valid"
+
+
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request, exc):
     # Do not return the submitted payload: it can contain a secret (device key, password).
-    fields = sorted({str(e["loc"][-1]) for e in exc.errors() if e.get("loc")} - {"key", "password", "current", "new"})
+    errors = exc.errors()
+    fields = sorted({str(e["loc"][-1]) for e in errors if e.get("loc")} - {"key", "password", "current", "new"})
     return JSONResponse(
         status_code=422,
-        content={"detail": "Invalid request", "fields": fields},
+        content={"detail": ". ".join(dict.fromkeys(_explain(e) for e in errors)) or "Invalid request", "fields": fields},
     )
 
 

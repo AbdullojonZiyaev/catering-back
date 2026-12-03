@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from db import connect
 
@@ -147,11 +147,18 @@ def change_password(body: PasswordChange, user: dict = Depends(current_user)):
 
 # ---- accounts (admin only) ----
 
+def _strip(v):
+    return " ".join(v.split()) if isinstance(v, str) else v
+
+
 class NewUser(BaseModel):
     username: str = Field(pattern=USERNAME)
     name: str = Field(min_length=1, max_length=80)
     role: Role = "logger"
     password: str = Field(min_length=8, max_length=200)
+
+    _st = field_validator("name", mode="before")(_strip)
+    _lo = field_validator("username", mode="before")(lambda v: v.strip().lower() if isinstance(v, str) else v)
 
 
 class UserChange(BaseModel):
@@ -159,6 +166,8 @@ class UserChange(BaseModel):
     role: Role | None = None
     active: bool | None = None
     password: str | None = Field(default=None, min_length=8, max_length=200)
+
+    _st = field_validator("name", mode="before")(_strip)
 
 
 USER_COLS = "username, name, role, active, created_at"
