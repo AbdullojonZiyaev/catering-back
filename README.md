@@ -48,12 +48,14 @@ Batch tracking (`tracking.py`, `auth.py`). Reads are open; 🔒 = signed in (`Au
 | GET / POST | `/api/users` | 🔒A List / add accounts `{username, name, role: logger\|admin, password}` |
 | PATCH | `/api/users/{username}` | 🔒A Change `name`, `role`, `active`, `password` (disabling or resetting signs them out) |
 | GET | `/api/containers` | Units (trucks, trolleys, fridges, cold rooms). `include_inactive=true` for out-of-service ones |
-| POST / PATCH | `/api/containers`, `/api/containers/{code}` | 🔒A Add `{code, name, kind, device?}` / change. `device` = the sensor ID in `readings` fitted to it |
+| POST / PATCH | `/api/containers`, `/api/containers/{code}` | 🔒A Add `{code, name, kind, device?}` / change. `device` = the sensor ID in `readings` fitted to it. `active: false` takes it out of service and records `closed_at`, `closed_by` |
+| DELETE | `/api/containers/{code}` | 🔒A Remove a unit added by mistake. Refused (409) once anything was scanned into it: take it out of service instead |
 | GET | `/api/batches` | Batches with where each is now (`container`, `assigned_at`, `assigned_by`), what each was made from (`inputs: [{code, amount}]`) and went into (`used_in: [codes]`). Query: `stage`, `container`, `include_inactive` |
 | GET | `/api/batches/{code}` | One batch |
 | POST | `/api/batches` | 🔒 Register `{code, stage, name, quantity?, quantity_unit?, supplier?, supplier_lot?, flight?, expires_at?, inputs?: [{code, amount?}]}`. A bad input undoes the whole registration |
 | POST | `/api/batches/{code}/inputs` | 🔒 Link more inputs later `{inputs: [{code, amount?}]}` |
-| PATCH | `/api/batches/{code}` | 🔒A Change the details (`active: false` closes it). The stage can't change |
+| PATCH | `/api/batches/{code}` | 🔒A Change the details (`active: false` closes it and records `closed_at`, `closed_by`; `true` reopens). The stage can't change |
+| DELETE | `/api/batches/{code}` | 🔒A Remove a batch registered by mistake, with its scans and input links. Refused (409) if it went into another batch: close it instead |
 | POST | `/api/assignments` | 🔒 `{batch, container}` put a batch in a unit, or move it (`container: null` takes it out). Returns `previous` |
 | GET | `/api/assignments` | Scan history, newest first, with `previous` unit and who scanned. Query: `batch`, `container`, `since`, `limit` |
 
@@ -74,7 +76,8 @@ dashboard's scan page, e.g. `https://<server>/#/scan?batch=M-1042`.
 
 **Upgrading an existing database:** on start-up the API renames `batches.meal` to `name`, adds the new
 columns and makes `quantity` a decimal. Existing batches become meal batches (`stage = 'meal'`). Nothing is
-deleted.
+deleted. It also adds `closed_at` / `closed_by` to batches and units; ones already closed get the time of
+the upgrade.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/readings \

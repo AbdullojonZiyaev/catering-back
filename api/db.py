@@ -109,6 +109,15 @@ CREATE TABLE IF NOT EXISTS assignments (
 );
 CREATE INDEX IF NOT EXISTS assignments_batch_time ON assignments (batch, assigned_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS assignments_time ON assignments (assigned_at DESC, id DESC);
+
+-- When a batch was closed / a unit taken out of service, and by whom (the "Closed" list).
+-- Rows closed before these columns existed get the time of the upgrade.
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS closed_by TEXT;
+ALTER TABLE containers ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+ALTER TABLE containers ADD COLUMN IF NOT EXISTS closed_by TEXT;
+UPDATE batches SET closed_at = now() WHERE NOT active AND closed_at IS NULL;
+UPDATE containers SET closed_at = now() WHERE NOT active AND closed_at IS NULL;
 """
 
 

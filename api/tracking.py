@@ -8,7 +8,7 @@ Reads are open (the operator dashboard has no sign-in); changes need a signed-in
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal
 
 import psycopg
@@ -53,7 +53,7 @@ class ContainerChange(BaseModel):
     active: bool | None = None
 
 
-CONTAINER_COLS = "code, name, kind, device, active, created_at"
+CONTAINER_COLS = "code, name, kind, device, active, created_at, closed_at, closed_by"
 
 
 @router.get("/containers")
@@ -76,8 +76,9 @@ def create_container(body: NewContainer, _: dict = Depends(admin_user)):
 
 
 @router.patch("/containers/{code}")
-def update_container(code: str, body: ContainerChange, _: dict = Depends(admin_user)):
+def update_container(code: str, body: ContainerChange, user: dict = Depends(admin_user)):
     changes = body.model_dump(exclude_unset=True)
+    _closing(changes, user)
     if "device" in changes:
         changes["device"] = changes["device"] or None
     if "name" in changes:
@@ -90,6 +91,30 @@ def update_container(code: str, body: ContainerChange, _: dict = Depends(admin_u
     if not row:
         raise HTTPException(status_code=404, detail="No such unit")
     return row
+
+
+def _closing(changes: dict, user: dict):
+    """Closing (active false) records when and by whom; reopening clears it."""
+    if "active" in changes:
+        changes["closed_at"] = None if changes["active"] else datetime.now(timezone.utc)
+        changes["closed_by"] = None if changes["active"] else user["name"]
+
+
+@router.delete("/containers/{code}", status_code=204)
+def delete_container(code: str, _: dict = Depends(admin_user)):
+    """Remove a unit added by mistake. Only a unit nothing was ever scanned into: otherwise the
+    batches' histories would lose it, so take it out of service instead."""
+    code = _clean_code(code)
+    with connect() as conn:
+        if not conn.execute("SELECT 1 FROM containers WHERE code = %s FOR UPDATE", (code,)).fetchone():
+            raise HTTPException(status_code=404, detail="No such unit")
+        n = conn.execute("SELECT count(*) AS n FROM assignments WHERE container = %s", (code,)).fetchone()["n"]
+        if n:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{code} can't be deleted: batches were scanned into it {n} time{'s' if n != 1 else ''}, and their histories need it. Take it out of service instead.",
+            )
+        conn.execute("DELETE FROM containers WHERE code = %s", (code,))
 
 
 # ---- batches: ingredient lots, production batches, meal batches ----
@@ -144,7 +169,7 @@ class NewInputs(BaseModel):
 # what it was made from (inputs) and what it went into (used_in)
 BATCHES_SQL = """
 SELECT b.code, b.stage, b.name, b.quantity, b.quantity_unit, b.supplier, b.supplier_lot, b.flight,
-       b.expires_at, b.active, b.created_at,
+       b.expires_at, b.active, b.created_at, b.closed_at, b.closed_by,
        a.container, a.assigned_at, u.name AS assigned_by,
        COALESCE((SELECT json_agg(json_build_object('code', i.input, 'amount', i.amount) ORDER BY i.created_at, i.input)
                  FROM batch_inputs i WHERE i.batch = b.code), '[]') AS inputs,
@@ -256,8 +281,9 @@ def add_inputs(code: str, body: NewInputs, user: dict = Depends(current_user)):
 
 
 @router.patch("/batches/{code}")
-def update_batch(code: str, body: BatchChange, _: dict = Depends(admin_user)):
+def update_batch(code: str, body: BatchChange, user: dict = Depends(admin_user)):
     changes = body.model_dump(exclude_unset=True)
+    _closing(changes, user)
     if "name" in changes:
         changes["name"] = changes["name"].strip()
     for k in ("flight", "quantity_unit", "supplier", "supplier_lot"):
@@ -271,6 +297,25 @@ def update_batch(code: str, body: BatchChange, _: dict = Depends(admin_user)):
         if not conn.execute(f"UPDATE batches SET {sets} WHERE code = %s RETURNING code", (*changes.values(), code)).fetchone():
             raise HTTPException(status_code=404, detail="No such batch")
         return conn.execute(BATCHES_SQL + " WHERE b.code = %s", (code,)).fetchone()
+
+
+@router.delete("/batches/{code}", status_code=204)
+def delete_batch(code: str, _: dict = Depends(admin_user)):
+    """Remove a batch registered by mistake, with its scans and its links to what it was made from.
+    Not one that went into another batch: that batch's trace would break. Close it instead."""
+    code = _clean_code(code)
+    with connect() as conn:
+        if not conn.execute("SELECT 1 FROM batches WHERE code = %s FOR UPDATE", (code,)).fetchone():
+            raise HTTPException(status_code=404, detail="No such batch")
+        used = [r["batch"] for r in conn.execute("SELECT batch FROM batch_inputs WHERE input = %s ORDER BY batch", (code,)).fetchall()]
+        if used:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{code} can't be deleted: it went into {', '.join(used)}. Delete {'that' if len(used) == 1 else 'those'} first, or close {code} instead.",
+            )
+        conn.execute("DELETE FROM batch_inputs WHERE batch = %s", (code,))
+        conn.execute("DELETE FROM assignments WHERE batch = %s", (code,))
+        conn.execute("DELETE FROM batches WHERE code = %s", (code,))
 
 
 # ---- assignments (the scans) ----
