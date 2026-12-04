@@ -16,6 +16,22 @@ CREATE TABLE IF NOT EXISTS readings (
     received_at TIMESTAMPTZ      NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS readings_device_time ON readings (device, received_at DESC);
+-- Status the node reports for the sensor (NORMAL, SENSOR_ERROR, ...). A faulty sensor sends no values.
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'NORMAL';
+ALTER TABLE readings ALTER COLUMN temperature DROP NOT NULL;
+ALTER TABLE readings ALTER COLUMN humidity DROP NOT NULL;
+-- Network and node health, sent with each reading (all optional; older firmware leaves them empty):
+--   rssi            Wi-Fi signal, dBm              last_send_ms     how long the previous send took
+--   seq             message number since boot      wifi_reconnects  Wi-Fi reconnections since boot
+--   uptime_s        seconds since boot             free_heap        free memory, bytes
+--   reset_reason    why the node last started (POWER_ON, BROWNOUT, PANIC, WATCHDOG, ...)
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS rssi SMALLINT;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS seq BIGINT;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS uptime_s BIGINT;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS free_heap INTEGER;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS last_send_ms INTEGER;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS wifi_reconnects INTEGER;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS reset_reason TEXT;
 CREATE INDEX IF NOT EXISTS readings_time ON readings (received_at DESC);
 
 -- People who sign in: data loggers scan batches into units, admins also manage the lists.
@@ -118,6 +134,49 @@ ALTER TABLE containers ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 ALTER TABLE containers ADD COLUMN IF NOT EXISTS closed_by TEXT;
 UPDATE batches SET closed_at = now() WHERE NOT active AND closed_at IS NULL;
 UPDATE containers SET closed_at = now() WHERE NOT active AND closed_at IS NULL;
+
+-- Settings shared by everyone. safe_range: the temperature range (°C) alerts are raised against.
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT        PRIMARY KEY,
+    value      JSONB       NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_by TEXT
+);
+INSERT INTO settings (key, value) VALUES ('safe_range', '{"lsl": 20, "usl": 25}') ON CONFLICT DO NOTHING;
+
+-- Every alert, kept after it ends (the record of excursions and what was done about them).
+--   warm / cold  a sensor read above / below the safe range; ends at the first reading back inside
+--   offline      a sensor fitted to a unit stopped sending; ends when data comes back
+--   sensor_error the node reports the sensor as faulty (status other than NORMAL); ends at the next NORMAL reading
+-- units / batches: the units the sensor is fitted to and every batch inside them while it lasted.
+-- At most one open alert of each group per sensor: temperature (warm/cold), offline, sensor_error.
+CREATE TABLE IF NOT EXISTS alerts (
+    id           BIGSERIAL        PRIMARY KEY,
+    device       TEXT             NOT NULL,
+    kind         TEXT             NOT NULL,
+    started_at   TIMESTAMPTZ      NOT NULL,
+    ended_at     TIMESTAMPTZ,
+    lsl          DOUBLE PRECISION,
+    usl          DOUBLE PRECISION,
+    last_value   DOUBLE PRECISION,
+    worst_value  DOUBLE PRECISION,
+    readings     INTEGER          NOT NULL DEFAULT 0,
+    units        TEXT[]           NOT NULL DEFAULT '{}',
+    batches      TEXT[]           NOT NULL DEFAULT '{}',
+    handled_at   TIMESTAMPTZ,
+    handled_by   TEXT,
+    handled_user BIGINT           REFERENCES users (id),
+    action       TEXT,
+    note         TEXT,
+    CHECK (ended_at IS NULL OR ended_at >= started_at)
+);
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS status TEXT;  -- sensor_error: the status the node sent
+ALTER TABLE alerts DROP CONSTRAINT IF EXISTS alerts_kind_check;
+ALTER TABLE alerts ADD CONSTRAINT alerts_kind_check CHECK (kind IN ('warm', 'cold', 'offline', 'sensor_error'));
+DROP INDEX IF EXISTS alerts_one_open;
+CREATE UNIQUE INDEX IF NOT EXISTS alerts_one_open_each ON alerts (device, (CASE WHEN kind IN ('warm', 'cold') THEN 'temp' ELSE kind END))
+    WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS alerts_time ON alerts (started_at DESC);
 """
 
 

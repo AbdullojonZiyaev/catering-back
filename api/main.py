@@ -10,8 +10,9 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
+import alerts
 import auth
 import tracking
 from db import connect, create_schema
@@ -30,7 +31,19 @@ async def lifespan(app):
             if attempt == 14:
                 raise
             await asyncio.sleep(2)
+    checker = asyncio.create_task(offline_checks())
     yield
+    checker.cancel()
+
+
+async def offline_checks():
+    """Every minute: open a no-data alert for fitted sensors that have gone quiet."""
+    while True:
+        try:
+            await asyncio.to_thread(alerts.check_offline)
+        except Exception as e:  # e.g. database briefly away: try again next round
+            print(f"offline check failed: {e}", flush=True)
+        await asyncio.sleep(alerts.CHECK_EVERY_S)
 
 
 app = FastAPI(title="Catering Sensor API", lifespan=lifespan)
@@ -39,20 +52,45 @@ app = FastAPI(title="Catering Sensor API", lifespan=lifespan)
 # bearer token, not cookies, so another site can't act for a signed-in user.
 origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
 app.add_middleware(
-    CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST", "PATCH"], allow_headers=["Authorization", "Content-Type"]
+    CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"]
 )
 app.include_router(auth.router)
 app.include_router(tracking.router)
+app.include_router(alerts.router)
 
 
 class Reading(BaseModel):
     # The key may come in the body (current firmware) or in the X-Device-Key header.
     key: SecretStr | None = None
     device: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    # What the node says about the sensor: NORMAL, or a fault such as SENSOR_ERROR (then no values)
+    status: str = Field(default="NORMAL", min_length=1, max_length=40, pattern=r"^[A-Z0-9_]+$")
     # Sensor ranges: SHT-type sensors read -40..125 °C
-    temperature: float = Field(ge=-60, le=125, allow_inf_nan=False)
-    humidity: float = Field(ge=0, le=100, allow_inf_nan=False)
+    temperature: float | None = Field(default=None, ge=-60, le=125, allow_inf_nan=False)
+    humidity: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
     source: Literal["sensor", "test"] = "sensor"
+    # Network and node health (optional)
+    rssi: int | None = Field(default=None, ge=-127, le=0)
+    seq: int | None = Field(default=None, ge=0, le=2**53)
+    uptime_s: int | None = Field(default=None, ge=0, le=20 * 365 * 86400)
+    free_heap: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    last_send_ms: int | None = Field(default=None, ge=0, le=600_000)
+    wifi_reconnects: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    reset_reason: str | None = Field(default=None, min_length=1, max_length=40, pattern=r"^[A-Z0-9_]+$")
+
+    @field_validator("status", "reset_reason", mode="before")
+    @classmethod
+    def status_upper(cls, v):
+        return v.strip().upper() if isinstance(v, str) else v
+
+    @model_validator(mode="after")
+    def values_when_normal(self):
+        if self.status == alerts.OK_STATUS and (self.temperature is None or self.humidity is None):
+            raise ValueError("A NORMAL reading needs a temperature and a humidity (send a fault status, e.g. SENSOR_ERROR, when the sensor can't be read)")
+        return self
+
+
+READING_COLS = "id, device, status, temperature, humidity, source, received_at, rssi, seq, uptime_s, free_heap, last_send_ms, wifi_reconnects, reset_reason"
 
 
 # Plain names for the fields in validation messages
@@ -61,6 +99,8 @@ FIELD_NAMES = {
     "supplier": "Supplier", "supplier_lot": "Supplier's lot number", "flight": "Flight", "expires_at": "Use-by",
     "kind": "Type", "device": "Sensor device ID", "username": "Username", "password": "Password", "new": "New password",
     "stage": "Stage", "inputs": "Inputs", "temperature": "Temperature", "humidity": "Humidity", "role": "Role",
+    "status": "Status", "rssi": "Signal (rssi)", "seq": "Sequence number", "uptime_s": "Uptime", "free_heap": "Free memory",
+    "last_send_ms": "Last send time", "wifi_reconnects": "Wi-Fi reconnects", "reset_reason": "Reset reason", "lsl": "Lower limit", "usl": "Upper limit", "action": "What was done", "note": "Note",
 }
 
 
@@ -127,12 +167,16 @@ def save_reading(reading: Reading, x_device_key: str | None = Header(default=Non
     with connect() as conn:
         row = conn.execute(
             """
-            INSERT INTO readings (device, temperature, humidity, source)
-            VALUES (%s, %s, %s, %s)
-            RETURNING id, device, temperature, humidity, received_at, source
-            """,
-            (reading.device, reading.temperature, reading.humidity, reading.source),
+            INSERT INTO readings (device, status, temperature, humidity, source,
+                                  rssi, seq, uptime_s, free_heap, last_send_ms, wifi_reconnects, reset_reason)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING {READING_COLS}
+            """.format(READING_COLS=READING_COLS),
+            (reading.device, reading.status, reading.temperature, reading.humidity, reading.source, reading.rssi, reading.seq,
+             reading.uptime_s, reading.free_heap, reading.last_send_ms, reading.wifi_reconnects, reading.reset_reason),
         ).fetchone()
+        if reading.source == "sensor":
+            alerts.on_reading(conn, reading.device, reading.temperature, reading.status, row["received_at"])
     return row
 
 
@@ -153,7 +197,7 @@ def list_readings(
         args.append(since)
     if not include_test:
         where.append("source = 'sensor'")
-    sql = "SELECT id, device, temperature, humidity, source, received_at FROM readings"
+    sql = f"SELECT {READING_COLS} FROM readings"
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY received_at DESC, id DESC LIMIT %s"
@@ -163,15 +207,21 @@ def list_readings(
 
 @app.get("/api/devices")
 def list_devices(include_test: bool = False):
-    """Every device that has sent data, with its latest reading."""
+    """Every device that has sent data, with its latest reading (status, values) and its last good
+    temperature (last_ok_temperature, last_ok_at), so a faulty sensor still shows its last known value."""
     filt = "" if include_test else "WHERE source = 'sensor'"
+    ok = "" if include_test else "AND o.source = 'sensor'"
     with connect() as conn:
         return conn.execute(
             f"""
             SELECT DISTINCT ON (device)
-                   device, temperature, humidity, received_at AS last_seen,
-                   COUNT(*) OVER (PARTITION BY device) AS readings
-            FROM readings {filt}
+                   device, status, temperature, humidity, received_at AS last_seen,
+                   rssi, seq, uptime_s, free_heap, last_send_ms, wifi_reconnects, reset_reason,
+                   COUNT(*) OVER (PARTITION BY device) AS readings,
+                   (SELECT o.temperature FROM readings o WHERE o.device = r.device AND o.temperature IS NOT NULL {ok}
+                     ORDER BY o.received_at DESC, o.id DESC LIMIT 1) AS last_ok_temperature,
+                   (SELECT max(o.received_at) FROM readings o WHERE o.device = r.device AND o.temperature IS NOT NULL {ok}) AS last_ok_at
+            FROM readings r {filt}
             ORDER BY device, received_at DESC, id DESC
             """
         ).fetchall()

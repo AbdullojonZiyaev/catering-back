@@ -32,9 +32,9 @@ It asks for the password. After that, admins add the data logger accounts in the
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/health` | `200` when the database answers, `503` when it doesn't |
-| POST | `/api/readings` | Store one reading. Device key in the body (`"key"`) or the `X-Device-Key` header |
-| GET | `/api/readings` | Newest readings first. Query: `device`, `since` (ISO time), `limit` (1–5000, default 200), `include_test` |
-| GET | `/api/devices` | Each device with its latest reading, last-seen time and reading count |
+| POST | `/api/readings` | Store one reading `{device, status?, temperature, humidity}`. Device key in the body (`"key"`) or the `X-Device-Key` header. `status` (default `NORMAL`, upper-case letters, digits, `_`): a fault such as `SENSOR_ERROR` may send `temperature` and `humidity` as `null`; a `NORMAL` reading needs both. Optional network and node health: `rssi` (dBm, −127 to 0), `seq` (message number since boot), `uptime_s`, `free_heap` (bytes), `last_send_ms` (how long the previous send took, 0–600000), `wifi_reconnects` (since boot), `reset_reason` (`POWER_ON`, `BROWNOUT`, `PANIC`, `WATCHDOG`, …) |
+| GET | `/api/readings` | Newest readings first, with every stored field. Query: `device`, `since` (ISO time), `limit` (1–5000, default 200), `include_test` |
+| GET | `/api/devices` | Each device with its latest reading (`status`, values), last-seen time, reading count, and its last good temperature (`last_ok_temperature`, `last_ok_at`) |
 
 Batch tracking (`tracking.py`, `auth.py`). Reads are open; 🔒 = signed in (`Authorization: Bearer <token>`),
 🔒A = admin.
@@ -58,6 +58,30 @@ Batch tracking (`tracking.py`, `auth.py`). Reads are open; 🔒 = signed in (`Au
 | DELETE | `/api/batches/{code}` | 🔒A Remove a batch registered by mistake, with its scans and input links. Refused (409) if it went into another batch: close it instead |
 | POST | `/api/assignments` | 🔒 `{batch, container}` put a batch in a unit, or move it (`container: null` takes it out). Returns `previous` |
 | GET | `/api/assignments` | Scan history, newest first, with `previous` unit and who scanned. Query: `batch`, `container`, `since`, `limit` |
+
+Alerts (`alerts.py`). Everyone sees the same alerts, and they are kept after they end, with what was done:
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/alerts` | Newest first. Query: `status` (`open`, `closed`, `all`), `since` (open ones plus those ended after it), `device`, `limit` (1–2000, default 200) |
+| POST | `/api/alerts/{id}/handled` | 🔒 `{action, note?}` record what was done (also after it ended). Stores `handled_at`, `handled_by`. 409 if already recorded |
+| DELETE | `/api/alerts/{id}/handled` | 🔒 Undo it: the person who recorded it, or an admin |
+| GET | `/api/settings/safe-range` | The safe temperature range `{lsl, usl, updated_at, updated_by}` alerts are raised against (default 20–25 °C) |
+| PATCH | `/api/settings/safe-range` | 🔒A `{lsl, usl}` change it for everyone (USL at least 0.5 °C above LSL, both −60 to 125). Applies from the next reading |
+
+How alerts are raised (only `sensor` readings; `test` readings never raise one):
+
+- `warm` / `cold`: a reading above USL / below LSL opens one; more readings outside update `last_value`,
+  `worst_value` and `readings`; the first reading back inside closes it (`ended_at`). The range in force when
+  it opened is kept (`lsl`, `usl`).
+- `sensor_error`: a reading with a status other than `NORMAL` opens one (`status` keeps what the node sent,
+  `readings` counts the fault reports); the next `NORMAL` reading closes it. Fault readings don't change the
+  temperature alert.
+- `offline`: every minute the API checks each sensor fitted to a unit in service. Quiet for 5 min and 5 usual
+  intervals (but under 7 days) opens one, starting at the last reading; the next reading closes it.
+- `units` and `batches` record the units the sensor is fitted to and every open batch inside them while the
+  alert lasted (the batches to check in a recall). At most one temperature and one offline alert are open per
+  sensor.
 
 The three stages (`stage`), as in the process flow:
 
@@ -105,6 +129,9 @@ curl -X POST http://127.0.0.1:8000/api/readings \
   dashboard's nginx they are public, including batch codes and the names of the people who scanned.
   Limit who can reach the server (AWS security group) if that matters.
 - Passwords are stored as scrypt hashes; session tokens only as SHA-256 hashes.
+- Upgrading: the `settings` and `alerts` tables are created on start. Alerts begin with the first reading
+  after the upgrade (older readings are not replayed). The safe range starts at 20–25 °C: an admin sets the
+  real one on the dashboard's Control chart page.
 - The API also joins the Docker network `catering` (created by this compose project). The dashboard's nginx
   joins it too and forwards its `/backend/*` requests to `http://api:8000`, so start this project first.
 - `CORS_ORIGINS` lists the browser origins allowed to call the API directly (default: the dashboard dev
