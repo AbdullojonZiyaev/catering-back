@@ -32,6 +32,29 @@ ALTER TABLE readings ADD COLUMN IF NOT EXISTS free_heap INTEGER;
 ALTER TABLE readings ADD COLUMN IF NOT EXISTS last_send_ms INTEGER;
 ALTER TABLE readings ADD COLUMN IF NOT EXISTS wifi_reconnects INTEGER;
 ALTER TABLE readings ADD COLUMN IF NOT EXISTS reset_reason TEXT;
+
+-- Buffered readings: the node keeps readings while offline and sends them later, with its own time.
+--   measured_at  when the reading was taken: the node's "timestamp" when it is plausible, else when received
+--   device_time  the node's timestamp as sent (kept even when not trusted, to show a wrong clock)
+--   time_source  'device' (measured_at from the node) or 'server' (no or implausible timestamp)
+--   queued       sent from the node's buffer;  queue_size: readings still waiting on the node
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'readings' AND column_name = 'measured_at') THEN
+        ALTER TABLE readings ADD COLUMN measured_at TIMESTAMPTZ;
+        UPDATE readings SET measured_at = received_at;
+        ALTER TABLE readings ALTER COLUMN measured_at SET DEFAULT now();
+        ALTER TABLE readings ALTER COLUMN measured_at SET NOT NULL;
+    END IF;
+END $$;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS device_time TIMESTAMPTZ;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS time_source TEXT NOT NULL DEFAULT 'server';
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS queued BOOLEAN;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS queue_size INTEGER;
+CREATE INDEX IF NOT EXISTS readings_device_measured ON readings (device, measured_at DESC);
+CREATE INDEX IF NOT EXISTS readings_measured ON readings (measured_at DESC);
+-- A buffered reading sent twice (the node retries when it didn't get the answer) is stored once
+CREATE UNIQUE INDEX IF NOT EXISTS readings_once ON readings (device, device_time, (coalesce(seq, -1))) WHERE device_time IS NOT NULL;
 CREATE INDEX IF NOT EXISTS readings_time ON readings (received_at DESC);
 
 -- People who sign in: data loggers scan batches into units, admins also manage the lists.

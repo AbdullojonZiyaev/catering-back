@@ -32,9 +32,9 @@ It asks for the password. After that, admins add the data logger accounts in the
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/health` | `200` when the database answers, `503` when it doesn't |
-| POST | `/api/readings` | Store one reading `{device, status?, temperature, humidity}`. Device key in the body (`"key"`) or the `X-Device-Key` header. `status` (default `NORMAL`, upper-case letters, digits, `_`): a fault such as `SENSOR_ERROR` may send `temperature` and `humidity` as `null`; a `NORMAL` reading needs both. Optional network and node health: `rssi` (dBm, −127 to 0), `seq` (message number since boot), `uptime_s`, `free_heap` (bytes), `last_send_ms` (how long the previous send took, 0–600000), `wifi_reconnects` (since boot), `reset_reason` (`POWER_ON`, `BROWNOUT`, `PANIC`, `WATCHDOG`, …) |
-| GET | `/api/readings` | Newest readings first, with every stored field. Query: `device`, `since` (ISO time), `limit` (1–5000, default 200), `include_test` |
-| GET | `/api/devices` | Each device with its latest reading (`status`, values), last-seen time, reading count, and its last good temperature (`last_ok_temperature`, `last_ok_at`) |
+| POST | `/api/readings` | Store one reading `{device, status?, temperature, humidity}`. Device key in the body (`"key"`) or the `X-Device-Key` header. `status` (default `NORMAL`, upper-case letters, digits, `_`): a fault such as `SENSOR_ERROR` may send `temperature` and `humidity` as `null`; a `NORMAL` reading needs both. Optional network and node health: `rssi` (dBm, −127 to 0), `seq` (message number since boot), `uptime_s`, `free_heap` (bytes), `last_send_ms` (how long the previous send took, 0–600000), `wifi_reconnects` (since boot), `reset_reason` (`POWER_ON`, `BROWNOUT`, `PANIC`, `WATCHDOG`, …). Buffering: `timestamp` (when it was taken, Unix seconds; milliseconds are recognised), `queued` (sent from the node's buffer), `queue_size` (readings still waiting). The reading is stored at `timestamp` (`measured_at`, `time_source: device`) when it is at most 5 min ahead of the server and at most 30 days old; otherwise at the time it arrived (`time_source: server`), keeping what was sent in `device_time`. A reading sent again (same device, `timestamp` and `seq`) is stored once: the answer is `200` with `"duplicate": true` instead of `201`; either way the node can drop it from its buffer |
+| GET | `/api/readings` | Newest first by the time they were taken (`measured_at`; `received_at` is when they arrived), with every stored field. `since` filters on `measured_at`. Query: `device`, `since` (ISO time), `limit` (1–5000, default 200), `include_test` |
+| GET | `/api/devices` | Each device with its latest reading by `measured_at` (`status`, values), `last_seen` (when it last sent anything), last-seen time, reading count, and its last good temperature (`last_ok_temperature`, `last_ok_at`) |
 
 Batch tracking (`tracking.py`, `auth.py`). Reads are open; 🔒 = signed in (`Authorization: Bearer <token>`),
 🔒A = admin.
@@ -79,6 +79,11 @@ How alerts are raised (only `sensor` readings; `test` readings never raise one):
   temperature alert.
 - `offline`: every minute the API checks each sensor fitted to a unit in service. Quiet for 5 min and 5 usual
   intervals (but under 7 days) opens one, starting at the last reading; the next reading closes it.
+- Times are when readings were taken (`measured_at`). A buffered reading older than the sensor's newest one
+  changes the past: the sensor's temperature and fault alerts are recalculated from the start of the alert it
+  falls in. Rows are reused where they overlap, so ids and recorded fixes stay (a fix stays with the excursion
+  that was going on when it was recorded); alerts with nothing behind them any more are removed unless a fix
+  was recorded. `offline` alerts use arrival times (no messages arrived) and end when anything arrives.
 - `units` and `batches` record the units the sensor is fitted to and every open batch inside them while the
   alert lasted (the batches to check in a recall). At most one temperature and one offline alert are open per
   sensor.
