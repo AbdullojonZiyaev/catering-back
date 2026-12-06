@@ -53,8 +53,29 @@ ALTER TABLE readings ADD COLUMN IF NOT EXISTS queued BOOLEAN;
 ALTER TABLE readings ADD COLUMN IF NOT EXISTS queue_size INTEGER;
 CREATE INDEX IF NOT EXISTS readings_device_measured ON readings (device, measured_at DESC);
 CREATE INDEX IF NOT EXISTS readings_measured ON readings (measured_at DESC);
--- A buffered reading sent twice (the node retries when it didn't get the answer) is stored once
-CREATE UNIQUE INDEX IF NOT EXISTS readings_once ON readings (device, device_time, (coalesce(seq, -1))) WHERE device_time IS NOT NULL;
+-- A buffered reading sent twice (the node retries when it didn't get the answer) is stored once.
+-- Only when the node's time is trusted: an unset clock restarts from zero at every boot, so two
+-- different readings can carry the same time; storing a rare repeat is better than losing a reading.
+DROP INDEX IF EXISTS readings_once;
+CREATE UNIQUE INDEX IF NOT EXISTS readings_once_trusted ON readings (device, device_time, (coalesce(seq, -1)))
+    WHERE device_time IS NOT NULL AND time_source = 'device';
+
+-- More node diagnostics (all optional). Sent with every message:
+--   time_synced      the node's clock was set (NTP) when the reading was taken
+--   min_free_heap    lowest free memory since boot, bytes   send_failures  failed uploads since boot
+-- Sent in the first message after a boot or a Wi-Fi reconnect only (empty in the others):
+--   firmware_version, boot_count (restarts ever, kept in flash), bssid and channel (the access point),
+--   chip_model, chip_revision (e.g. 301 = v3.1), mac
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS time_synced BOOLEAN;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS min_free_heap INTEGER;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS send_failures INTEGER;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS firmware_version TEXT;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS boot_count INTEGER;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS bssid TEXT;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS channel SMALLINT;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS chip_model TEXT;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS chip_revision INTEGER;
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS mac TEXT;
 CREATE INDEX IF NOT EXISTS readings_time ON readings (received_at DESC);
 
 -- People who sign in: data loggers scan batches into units, admins also manage the lists.

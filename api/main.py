@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -59,6 +60,14 @@ app.include_router(tracking.router)
 app.include_router(alerts.router)
 
 
+# Range of each numeric diagnostic; anything else is stored as empty (see Reading.diagnostic_number)
+DIAG_RANGES = {
+    "rssi": (-127, 0), "uptime_s": (0, 20 * 365 * 86400), "free_heap": (0, 2**31 - 1), "last_send_ms": (0, 600_000),
+    "wifi_reconnects": (0, 2**31 - 1), "min_free_heap": (0, 2**31 - 1), "send_failures": (0, 2**31 - 1),
+    "boot_count": (0, 2**31 - 1), "channel": (0, 255), "chip_revision": (0, 1_000_000),
+}
+
+
 class Reading(BaseModel):
     # The key may come in the body (current firmware) or in the X-Device-Key header.
     key: SecretStr | None = None
@@ -70,18 +79,31 @@ class Reading(BaseModel):
     humidity: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
     source: Literal["sensor", "test"] = "sensor"
     # Network and node health (optional)
-    rssi: int | None = Field(default=None, ge=-127, le=0)
+    rssi: int | None = None
     seq: int | None = Field(default=None, ge=0, le=2**53)
-    uptime_s: int | None = Field(default=None, ge=0, le=20 * 365 * 86400)
-    free_heap: int | None = Field(default=None, ge=0, le=2**31 - 1)
-    last_send_ms: int | None = Field(default=None, ge=0, le=600_000)
-    wifi_reconnects: int | None = Field(default=None, ge=0, le=2**31 - 1)
-    reset_reason: str | None = Field(default=None, min_length=1, max_length=40, pattern=r"^[A-Z0-9_]+$")
+    uptime_s: int | None = None
+    free_heap: int | None = None
+    last_send_ms: int | None = None
+    wifi_reconnects: int | None = None
+    reset_reason: str | None = None
     # Buffering: when the reading was taken (Unix time, seconds; milliseconds are recognised), whether it
     # comes from the node's buffer, and how many readings are still waiting there
     timestamp: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     queued: bool | None = None
     queue_size: int | None = Field(default=None, ge=0, le=10_000_000)
+    # More diagnostics. Every message: whether the clock was set when the reading was taken, the
+    # lowest free memory and the failed uploads since boot. First message after a boot or a Wi-Fi
+    # reconnect only: firmware, boot count, access point and chip identity.
+    time_synced: bool | None = None
+    min_free_heap: int | None = None
+    send_failures: int | None = None
+    boot_count: int | None = None
+    channel: int | None = None
+    chip_revision: int | None = None
+    firmware_version: str | None = None
+    bssid: str | None = None
+    chip_model: str | None = None
+    mac: str | None = None
 
     def device_time(self) -> datetime | None:
         if self.timestamp is None:
@@ -92,10 +114,44 @@ class Reading(BaseModel):
         except (OverflowError, OSError, ValueError):
             return None
 
-    @field_validator("status", "reset_reason", mode="before")
+    @field_validator("status", mode="before")
     @classmethod
     def status_upper(cls, v):
         return v.strip().upper() if isinstance(v, str) else v
+
+    @field_validator("reset_reason", mode="before")
+    @classmethod
+    def reset_code(cls, v):
+        if not isinstance(v, str):
+            return None
+        v = v.strip().upper()
+        return v if CODE_RE.fullmatch(v) else None
+
+    # Diagnostics are informational: a value out of range or in an unexpected form is dropped (stored
+    # empty) rather than rejecting the whole reading, so a firmware quirk never costs a temperature.
+    @field_validator(*DIAG_RANGES, mode="before")
+    @classmethod
+    def diagnostic_number(cls, v, info):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or (isinstance(v, float) and not v.is_integer()):
+            return None
+        lo, hi = DIAG_RANGES[info.field_name]
+        return int(v) if lo <= v <= hi else None
+
+    @field_validator("bssid", "mac", mode="before")
+    @classmethod
+    def mac_address(cls, v):
+        if not isinstance(v, str):
+            return None
+        v = v.strip().upper().replace("-", ":")
+        return v if MAC_RE.fullmatch(v) else None
+
+    @field_validator("firmware_version", "chip_model", mode="before")
+    @classmethod
+    def short_text(cls, v):
+        if not isinstance(v, str):
+            return None
+        v = v.strip()
+        return v if TEXT_RE.fullmatch(v) else None
 
     @model_validator(mode="after")
     def values_when_normal(self):
@@ -104,9 +160,21 @@ class Reading(BaseModel):
         return self
 
 
+MAC_RE = re.compile(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}")
+TEXT_RE = re.compile(r"[A-Za-z0-9 ._+()/-]{1,40}")
+CODE_RE = re.compile(r"[A-Z0-9_]{1,40}")
+
+# Optional node fields, stored as sent (in this order)
+NODE_COLS = (
+    "rssi", "seq", "uptime_s", "free_heap", "last_send_ms", "wifi_reconnects", "reset_reason",
+    "time_synced", "min_free_heap", "send_failures", "firmware_version", "boot_count", "bssid", "channel",
+    "chip_model", "chip_revision", "mac",
+)
+# Sent only in the first message after a boot or a reconnect
+ONCE_COLS = ("reset_reason", "firmware_version", "boot_count", "bssid", "channel", "chip_model", "chip_revision", "mac")
 READING_COLS = (
     "id, device, status, temperature, humidity, source, measured_at, received_at, device_time, time_source, queued, queue_size, "
-    "rssi, seq, uptime_s, free_heap, last_send_ms, wifi_reconnects, reset_reason"
+    + ", ".join(NODE_COLS)
 )
 # The node's time is used when it is plausible: not ahead of the server by more than CLOCK_AHEAD,
 # and not older than MAX_BACKLOG (a buffer this old, or a clock that was never set, is not trusted)
@@ -121,7 +189,8 @@ FIELD_NAMES = {
     "kind": "Type", "device": "Sensor device ID", "username": "Username", "password": "Password", "new": "New password",
     "stage": "Stage", "inputs": "Inputs", "temperature": "Temperature", "humidity": "Humidity", "role": "Role",
     "status": "Status", "rssi": "Signal (rssi)", "seq": "Sequence number", "uptime_s": "Uptime", "free_heap": "Free memory",
-    "timestamp": "Timestamp", "queued": "Queued", "queue_size": "Queue size", "last_send_ms": "Last send time", "wifi_reconnects": "Wi-Fi reconnects", "reset_reason": "Reset reason", "lsl": "Lower limit", "usl": "Upper limit", "action": "What was done", "note": "Note",
+    "timestamp": "Timestamp", "queued": "Queued", "queue_size": "Queue size", "last_send_ms": "Last send time", "wifi_reconnects": "Wi-Fi reconnects", "reset_reason": "Reset reason", "time_synced": "Clock synced", "min_free_heap": "Lowest free memory",
+    "send_failures": "Failed sends", "boot_count": "Boot count", "channel": "Wi-Fi channel", "chip_revision": "Chip revision", "lsl": "Lower limit", "usl": "Upper limit", "action": "What was done", "note": "Note",
 }
 
 
@@ -189,24 +258,26 @@ def save_reading(reading: Reading, response: Response, x_device_key: str | None 
 
     now = datetime.now(timezone.utc)
     sent = reading.device_time()
-    trusted = sent is not None and now - MAX_BACKLOG <= sent <= now + CLOCK_AHEAD
+    # The node's time is used when it is plausible and the node doesn't say its clock was unset
+    trusted = sent is not None and reading.time_synced is not False and now - MAX_BACKLOG <= sent <= now + CLOCK_AHEAD
+    node = [getattr(reading, c) for c in NODE_COLS]
     with connect() as conn:
         row = conn.execute(
             f"""
             INSERT INTO readings (device, status, temperature, humidity, source, measured_at, device_time, time_source,
-                                  queued, queue_size, rssi, seq, uptime_s, free_heap, last_send_ms, wifi_reconnects, reset_reason)
-            VALUES (%s, %s, %s, %s, %s, coalesce(%s, now()), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (device, device_time, (coalesce(seq, -1))) WHERE device_time IS NOT NULL DO NOTHING
+                                  queued, queue_size, {", ".join(NODE_COLS)})
+            VALUES (%s, %s, %s, %s, %s, coalesce(%s, now()), %s, %s, %s, %s, {", ".join(["%s"] * len(NODE_COLS))})
+            ON CONFLICT (device, device_time, (coalesce(seq, -1))) WHERE device_time IS NOT NULL AND time_source = 'device' DO NOTHING
             RETURNING {READING_COLS}
             """,
             (reading.device, reading.status, reading.temperature, reading.humidity, reading.source, sent if trusted else None, sent,
-             "device" if trusted else "server", reading.queued, reading.queue_size, reading.rssi, reading.seq, reading.uptime_s,
-             reading.free_heap, reading.last_send_ms, reading.wifi_reconnects, reading.reset_reason),
+             "device" if trusted else "server", reading.queued, reading.queue_size, *node),
         ).fetchone()
         if row is None:
             response.status_code = 200
             dup = conn.execute(
-                f"SELECT {READING_COLS} FROM readings WHERE device = %s AND device_time = %s AND coalesce(seq, -1) = coalesce(%s, -1)",
+                f"""SELECT {READING_COLS} FROM readings WHERE device = %s AND device_time = %s
+                      AND coalesce(seq, -1) = coalesce(%s, -1) AND time_source = 'device'""",
                 (reading.device, sent, reading.seq),
             ).fetchone()
             return {**dup, "duplicate": True}
@@ -244,21 +315,36 @@ def list_readings(
 def list_devices(include_test: bool = False):
     """Every device that has sent data, with its latest reading by measured time (status, values,
     measured_at), when it was last heard from (last_seen: newest received_at, also for buffered readings),
-    and its last good temperature (last_ok_temperature, last_ok_at), so a faulty sensor still shows a value."""
+    and its last good temperature (last_ok_temperature, last_ok_at), so a faulty sensor still shows a value.
+    Firmware, boot count, access point and chip identity come from the newest message that carried them
+    (the node sends them only after a boot or a Wi-Fi reconnect)."""
     filt = "" if include_test else "WHERE source = 'sensor'"
     ok = "" if include_test else "AND o.source = 'sensor'"
+    # Fields sent only after a boot or reconnect: the newest message that had them
+    once = "".join(
+        f"(SELECT o.{c} FROM readings o WHERE o.device = l.device AND o.{c} IS NOT NULL {ok} "
+        f"ORDER BY o.received_at DESC, o.id DESC LIMIT 1) AS {c},\n"
+        for c in ONCE_COLS
+    )
+    # The latest reading per device first, so the lookups run once per device, not once per reading
     with connect() as conn:
         return conn.execute(
             f"""
-            SELECT DISTINCT ON (device)
-                   device, status, temperature, humidity, measured_at, time_source,
-                   max(received_at) OVER (PARTITION BY device) AS last_seen,
-                   rssi, seq, uptime_s, free_heap, last_send_ms, wifi_reconnects, reset_reason,
-                   COUNT(*) OVER (PARTITION BY device) AS readings,
-                   (SELECT o.temperature FROM readings o WHERE o.device = r.device AND o.temperature IS NOT NULL {ok}
+            WITH l AS (
+                SELECT DISTINCT ON (device)
+                       device, status, temperature, humidity, measured_at, time_source,
+                       rssi, seq, uptime_s, free_heap, last_send_ms, wifi_reconnects, time_synced, min_free_heap, send_failures
+                FROM readings {filt}
+                ORDER BY device, measured_at DESC, id DESC
+            ), n AS (
+                SELECT device, max(received_at) AS last_seen, count(*) AS readings FROM readings {filt} GROUP BY device
+            )
+            SELECT l.*, n.last_seen, n.readings,
+                   {once}
+                   (SELECT o.temperature FROM readings o WHERE o.device = l.device AND o.temperature IS NOT NULL {ok}
                      ORDER BY o.measured_at DESC, o.id DESC LIMIT 1) AS last_ok_temperature,
-                   (SELECT max(o.measured_at) FROM readings o WHERE o.device = r.device AND o.temperature IS NOT NULL {ok}) AS last_ok_at
-            FROM readings r {filt}
-            ORDER BY device, measured_at DESC, id DESC
+                   (SELECT max(o.measured_at) FROM readings o WHERE o.device = l.device AND o.temperature IS NOT NULL {ok}) AS last_ok_at
+            FROM l JOIN n USING (device)
+            ORDER BY l.device
             """
         ).fetchall()
