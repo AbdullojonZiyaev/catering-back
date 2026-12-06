@@ -375,7 +375,7 @@ class NewInputs(BaseModel):
 # what it was made from (inputs) and what it went into (used_in)
 BATCHES_SQL = """
 SELECT b.code, b.stage, b.name, b.quantity, b.quantity_unit, b.supplier, b.supplier_lot, b.flight,
-       b.expires_at, b.active, b.created_at, b.closed_at, b.closed_by,
+       b.expires_at, b.active, b.created_at, b.closed_at, b.closed_by, b.dispatched_at, b.dispatched_by,
        a.container, a.assigned_at, u.name AS assigned_by,
        COALESCE((SELECT json_agg(json_build_object('code', i.input, 'amount', i.amount) ORDER BY i.created_at, i.input)
                  FROM batch_inputs i WHERE i.batch = b.code), '[]') AS inputs,
@@ -577,6 +577,8 @@ def add_inputs(code: str, body: NewInputs, user: dict = Depends(current_user)):
 def update_batch(code: str, body: BatchChange, user: dict = Depends(admin_user)):
     changes = body.model_dump(exclude_unset=True)
     _closing(changes, user)
+    if changes.get("active") is True:  # reopened: no longer dispatched either
+        changes["dispatched_at"] = changes["dispatched_by"] = None
     if "name" in changes:
         changes["name"] = changes["name"].strip()
     for k in ("flight", "quantity_unit", "supplier", "supplier_lot"):
@@ -617,6 +619,47 @@ def update_batch(code: str, body: BatchChange, user: dict = Depends(admin_user))
         if old["stage"] == "ingredient" and {"contains", "may_contain", "halal"} & changes.keys():
             row["affected"] = _affected(conn, code)
         return row
+
+
+class Dispatch(BaseModel):
+    flight: str | None = Field(default=None, max_length=20, pattern=FLIGHT)  # needed when the batch has none yet
+
+    _fl = field_validator("flight", mode="before")(lambda v: _flight(v) or None)
+
+
+@router.post("/batches/{code}/dispatch")
+def dispatch_batch(code: str, body: Dispatch, user: dict = Depends(current_user)):
+    """A meal batch leaves on its flight: sets the flight (if it had none) and closes the batch, recording
+    when and by whom. Any signed-in user (data loggers do it on the scan page when the trolley goes out).
+    Refused for a batch that could not be loaded (allergen against its special meal, not halal), an
+    expired one, or a flight other than the one it was registered for (an admin changes that first)."""
+    code = _clean_code(code)
+    with connect() as conn:
+        b = conn.execute("SELECT stage, active, flight, dispatched_at, expires_at < now() AS expired FROM batches WHERE code = %s FOR UPDATE", (code,)).fetchone()
+        if not b:
+            raise HTTPException(status_code=404, detail="No such batch")
+        if b["stage"] != "meal":
+            raise HTTPException(status_code=422, detail=f"{code} is {STAGE_NAME[b['stage']]}. Only meal batches go on a flight.")
+        if not b["active"]:
+            raise HTTPException(status_code=409, detail=f"{code} was dispatched on {b['flight']} already" if b["dispatched_at"] else f"{code} is closed")
+        flight = body.flight or b["flight"]
+        if not flight:
+            raise HTTPException(status_code=422, detail=f"{code} has no flight yet: give the flight it goes on, e.g. EK202")
+        if b["flight"] and body.flight and body.flight != b["flight"]:
+            raise HTTPException(status_code=409, detail=f"{code} is for {b['flight']}, not {body.flight}. An admin can change its flight first.")
+        if b["expired"]:
+            raise HTTPException(status_code=409, detail=f"{code} is past its use-by and can't go on a flight")
+        problems = _batch(conn, code)["problems"]
+        if problems:
+            raise HTTPException(status_code=409, detail=f"{code} can't go on a flight: {' · '.join(p['text'] for p in problems)}")
+        conn.execute(
+            """
+            UPDATE batches SET flight = %s, active = false, closed_at = now(), closed_by = %s, dispatched_at = now(), dispatched_by = %s
+            WHERE code = %s
+            """,
+            (flight, user["name"], user["name"], code),
+        )
+        return _batch(conn, code)
 
 
 @router.delete("/batches/{code}", status_code=204)

@@ -184,6 +184,11 @@ ALTER TABLE batches ADD COLUMN IF NOT EXISTS contains    TEXT[] NOT NULL DEFAULT
 ALTER TABLE batches ADD COLUMN IF NOT EXISTS may_contain TEXT[] NOT NULL DEFAULT '{}';
 ALTER TABLE batches ADD COLUMN IF NOT EXISTS halal       BOOLEAN;
 ALTER TABLE batches ADD COLUMN IF NOT EXISTS meal_code   TEXT;
+
+-- A meal batch dispatched to its flight (POST /api/batches/{code}/dispatch): closed, with when and by whom.
+-- NULL for batches closed any other way. Reopening the batch clears it.
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMPTZ;
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS dispatched_by TEXT;
 UPDATE containers SET closed_at = now() WHERE NOT active AND closed_at IS NULL;
 
 -- Settings shared by everyone. safe_range: the temperature range (°C) alerts are raised against.
