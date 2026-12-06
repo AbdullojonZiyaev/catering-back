@@ -50,14 +50,34 @@ Batch tracking (`tracking.py`, `auth.py`). Reads are open; 🔒 = signed in (`Au
 | GET | `/api/containers` | Units (trucks, trolleys, fridges, cold rooms). `include_inactive=true` for out-of-service ones |
 | POST / PATCH | `/api/containers`, `/api/containers/{code}` | 🔒A Add `{code, name, kind, device?}` / change. `device` = the sensor ID in `readings` fitted to it. `active: false` takes it out of service and records `closed_at`, `closed_by` |
 | DELETE | `/api/containers/{code}` | 🔒A Remove a unit added by mistake. Refused (409) once anything was scanned into it: take it out of service instead |
-| GET | `/api/batches` | Batches with where each is now (`container`, `assigned_at`, `assigned_by`), what each was made from (`inputs: [{code, amount}]`) and went into (`used_in: [codes]`, `used_amount`: the amounts given, summed). Query: `stage`, `container`, `include_inactive` |
+| GET | `/api/batches` | Batches with where each is now (`container`, `assigned_at`, `assigned_by`), what each was made from (`inputs: [{code, amount}]`) and went into (`used_in: [codes]`, `used_amount`: the amounts given, summed). Query: `stage`, `container`, `include_inactive`. Also the allergen fields below (`contains_all`, `halal_status`, `problems`, ...) |
 | GET | `/api/batches/{code}` | One batch |
-| POST | `/api/batches` | 🔒 Register `{code, stage, name, quantity?, quantity_unit?, supplier?, supplier_lot?, flight?, expires_at?, inputs?: [{code, amount?}]}`. A bad input undoes the whole registration |
-| POST | `/api/batches/{code}/inputs` | 🔒 Link more inputs later `{inputs: [{code, amount?}]}` |
-| PATCH | `/api/batches/{code}` | 🔒A Change the details (`active: false` closes it and records `closed_at`, `closed_by`; `true` reopens). The stage can't change |
+| GET | `/api/diet` | The allergen and diet tags and the special meal codes, with what each code rules out |
+| POST | `/api/batches` | 🔒 Register `{code, stage, name, quantity?, quantity_unit?, supplier?, supplier_lot?, flight?, expires_at?, contains?, may_contain?, halal?, meal_code?, inputs?: [{code, amount?}]}`. A bad input undoes the whole registration. Refused (422) if it breaks the allergen / halal rules below |
+| POST | `/api/batches/{code}/inputs` | 🔒 Link more inputs later `{inputs: [{code, amount?}]}`. Refused (422) if a new input breaks the rules |
+| PATCH | `/api/batches/{code}` | 🔒A Change the details (`active: false` closes it and records `closed_at`, `closed_by`; `true` reopens). The stage can't change. Changing a lot's `contains`, `may_contain` or `halal` is always saved and returns `affected`: the batches made from it that now have a problem |
 | DELETE | `/api/batches/{code}` | 🔒A Remove a batch registered by mistake, with its scans and input links. Refused (409) if it went into another batch: close it instead |
 | POST | `/api/assignments` | 🔒 `{batch, container}` put a batch in a unit, or move it (`container: null` takes it out). Returns `previous` |
 | GET | `/api/assignments` | Scan history, newest first, with `previous` unit and who scanned. Query: `batch`, `container`, `since`, `limit` |
+
+Allergens, diet and halal (`tracking.py`, `GET /api/diet` for the lists):
+
+- Recorded on **ingredient lots** when received: `contains` (the 14 major allergens, e.g. `gluten`, `milk`,
+  `tree_nuts`, plus diet tags such as `beef`, `poultry`, `gelatine`, `honey`, `root_veg`), `may_contain`
+  (allergens as traces) and `halal` (`true` certificate seen, `false` not halal, `null` not recorded).
+- **Production and meal batches** get them from every lot they were made from, all the way back
+  (`contains_all`, `may_contain_all`, `halal_status`: `yes` / `no` / `unknown`). They can't be typed on them.
+- A **meal batch** can have a special meal code (`meal_code`: `GFML`, `VGML`, `NLML`, `AVML`, `VJML`, `HNML`,
+  `BBML`, `KSML`, `BLML`, `DBML`, `LFML`, `LSML`, `CHML`, as on the Emirates dietary page). Each code rules out
+  some tags (GFML: gluten; NLML: milk; VGML: meat, poultry, fish, seafood, egg, milk, honey, gelatine, ...).
+  The ones that depend on the recipe (low salt, diabetic, ...) rule out nothing here.
+- `problems` lists what is wrong: `halal` (a lot is not halal certified: all meals must be halal), `diet`
+  (the meal code rules out something a lot contains, naming the lot) and `unchecked` (a special meal with a
+  production or meal batch that has nothing linked, so its ingredients are unknown). `warnings`: halal not
+  recorded for a lot, or traces (`may_contain`) of something the meal code rules out.
+- Registering, linking or setting a meal code that would add a `halal` or `diet` problem is refused (422).
+  A batch with **any** problem can't be scanned into a truck or trolley (409); fridges and cold rooms are fine.
+  So when a supplier reports an undeclared allergen, correcting the lot blocks every special meal made from it.
 
 Alerts (`alerts.py`). Everyone sees the same alerts, and they are kept after they end, with what was done:
 

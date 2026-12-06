@@ -177,6 +177,13 @@ ALTER TABLE batches ADD COLUMN IF NOT EXISTS closed_by TEXT;
 ALTER TABLE containers ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 ALTER TABLE containers ADD COLUMN IF NOT EXISTS closed_by TEXT;
 UPDATE batches SET closed_at = now() WHERE NOT active AND closed_at IS NULL;
+
+-- Allergens, diet and halal (see tracking.py). Recorded on ingredient lots; production and meal
+-- batches get them from their lots. meal_code: the special meal a meal batch is (GFML, VGML, ...).
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS contains    TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS may_contain TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS halal       BOOLEAN;
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS meal_code   TEXT;
 UPDATE containers SET closed_at = now() WHERE NOT active AND closed_at IS NULL;
 
 -- Settings shared by everyone. safe_range: the temperature range (°C) alerts are raised against.
